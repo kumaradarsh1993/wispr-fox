@@ -2,10 +2,10 @@ window.PRODUCT_SITE = {
   name: "wispr-fox",
   mark: "WF",
   product: "dictation",
-  kicker: "Free, open-source desktop dictation",
+  kicker: "Free, open-source desktop dictation · v3.7",
   headline: "Press a key. Talk. Get text where your cursor already is.",
   subhead: "wispr-fox is for people who write more than they want to type. Hold a hotkey, speak naturally, and send a raw transcript, cleaned note, or polished draft into Gmail, Slack, docs, forms, or wherever you were already working.",
-  insight: "The user promise is simple: high-quality speech-to-text without a monthly dictation subscription, without an account, and without moving your writing into someone else's editor.",
+  insight: "The user promise is simple: high-quality speech-to-text without a monthly dictation subscription, without needing an account, and without moving your writing into someone else's editor.",
   repoUrl: "https://github.com/kumaradarsh1993/wispr-fox",
   scene: "dictation",
   theme: {
@@ -22,18 +22,18 @@ window.PRODUCT_SITE = {
   downloads: [
     {
       label: "Download for Windows",
-      note: "Stable v2.0.0 installer",
-      href: "https://github.com/kumaradarsh1993/wispr-fox/releases/download/v2.0.0/wispr-fox_2.0.0_x64-setup.exe"
+      note: "Stable v3.7.0 installer",
+      href: "https://github.com/kumaradarsh1993/wispr-fox/releases/download/v3.7.0/wispr-fox_3.7.0_x64-setup.exe"
     },
     {
       label: "Download for macOS",
       note: "Apple silicon DMG",
-      href: "https://github.com/kumaradarsh1993/wispr-fox/releases/download/v2.0.0/wispr-fox_2.0.0_aarch64.dmg"
+      href: "https://github.com/kumaradarsh1993/wispr-fox/releases/download/v3.7.0/wispr-fox_3.7.0_aarch64.dmg"
     },
     {
       label: "Download for Linux",
       note: "AppImage",
-      href: "https://github.com/kumaradarsh1993/wispr-fox/releases/download/v2.0.0/wispr-fox_2.0.0_amd64.AppImage"
+      href: "https://github.com/kumaradarsh1993/wispr-fox/releases/download/v3.7.0/wispr-fox_3.7.0_amd64.AppImage"
     },
     {
       label: "Beta builds",
@@ -49,7 +49,7 @@ window.PRODUCT_SITE = {
     "Raw transcript, cleanup, and drafting hotkeys",
     "Bring your own key: Deepgram, Groq, OpenAI, and more",
     "Fox, Paperclip, real Clippy, and cat avatars",
-    "No telemetry, account, or hosted app login"
+    "No telemetry; account sync across devices is optional"
   ],
   hero: {
     title: "Hold to dictate",
@@ -72,7 +72,7 @@ window.PRODUCT_SITE = {
   beats: [
     {
       title: "Start from the app you are already using",
-      body: "Hold F8 on Windows or Control-Option-D on Mac. The avatar wakes up, the waveform starts, and you speak without opening a separate editor.",
+      body: "Hold F8 on Windows or Option+Space on a Mac. The avatar wakes up, the waveform starts, and you speak without opening a separate editor.",
       tag: "Hotkey",
       visual: "listen"
     },
@@ -96,7 +96,7 @@ window.PRODUCT_SITE = {
     }
   ],
   downloadTitle: "Start with the stable build",
-  downloadIntro: "Most people should install the stable release first. Beta builds are where provider, usage, and avatar experiments appear before they are promoted.",
+  downloadIntro: "wispr-fox v3.7.0 is the current stable release: Refresh checks that your notes are in sync across devices, and long recordings now transcribe in full. Most people should install the stable release; beta builds are where new features appear before they are promoted.",
   panels: [
     {
       title: "Free speech-to-text",
@@ -104,7 +104,7 @@ window.PRODUCT_SITE = {
     },
     {
       title: "Private by design",
-      body: "No hosted wispr-fox account. API keys stay in your OS keychain or encrypted local fallback. Audio is sent only when you choose to dictate."
+      body: "No account needed. Sign in only if you want your transcripts on every device. API keys stay in your OS keychain or encrypted local fallback. Audio is sent only when you choose to dictate."
     },
     {
       title: "Personality without lock-in",
