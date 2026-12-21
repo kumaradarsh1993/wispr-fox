@@ -49,7 +49,7 @@ const FALLBACK: AppSettings = {
   light_provider: "groq",
   advanced_provider: "groq",
   drafting_provider: "groq",
-  stt_model: "whisper-large-v3-turbo",
+  stt_model: "whisper-large-v3",
   language_hint: null,
   noise_reduction: "off",
   input_device: null,
@@ -75,6 +75,8 @@ const FALLBACK: AppSettings = {
   adapt_to_app: true,
   device_name: "",
   upload_kind: "voice_note",
+  stt_fallback: true,
+  stt_fallback_model: "whisper-large",
 };
 
 class SettingsStore {
@@ -308,6 +310,33 @@ class SettingsStore {
         }
         try {
           await store?.set("draftCleanForced", true);
+          await store?.save();
+        } catch {
+          /* best-effort marker */
+        }
+      }
+    }
+
+    // 2c-2) One-time (Dec 2026): Groq dictation moves from Turbo to Whisper
+    //     Large v3. Turbo is now the automatic first fallback when Large
+    //     v3's free-tier hour runs out (each model has its own budget), so
+    //     Large v3 first costs nothing in reliability. Marker-gated, so a
+    //     later deliberate switch back to Turbo sticks.
+    {
+      const store = await this.getStore().catch(() => null);
+      let done = false;
+      try {
+        done = (await store?.get<boolean>("sttLargeV3Migrated")) ?? false;
+      } catch {
+        /* treat as not-yet-migrated */
+      }
+      if (!done) {
+        if (this.s.stt_provider === "groq" && this.s.stt_model === "whisper-large-v3-turbo") {
+          this.s.stt_model = "whisper-large-v3";
+          migrated = true;
+        }
+        try {
+          await store?.set("sttLargeV3Migrated", true);
           await store?.save();
         } catch {
           /* best-effort marker */

@@ -1,17 +1,20 @@
 //! Speech-to-text provider abstraction.
 //!
-//! Primary impl is Groq whisper-large-v3-turbo (see `groq.rs`). Adding a new
-//! provider = implementing `SttProvider` for it. The flow layer holds a boxed
-//! trait object so providers can be swapped at runtime per user settings.
+//! Primary impl is Groq Whisper Large v3 (see `groq.rs`), with automatic
+//! fallback to other engines in `chain.rs`. Adding a new provider =
+//! implementing `SttProvider` for it. The flow layer holds a boxed trait
+//! object so providers can be swapped at runtime per user settings.
 
 use std::path::Path;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+pub mod chain;
 pub mod chunk;
 pub mod deepgram;
 pub mod elevenlabs;
+pub mod gemini;
 pub mod groq;
 pub mod openai;
 pub mod speakers;

@@ -697,6 +697,34 @@ impl History {
         Ok(())
     }
 
+    /// Add one line to a row's event log after its run has finished (a title
+    /// that failed in the background, say). `ms` is the time since the row
+    /// was created, so the line sorts after the run's own events.
+    pub fn append_event(&self, id: &str, msg: &str) -> Result<()> {
+        let conn = self.inner.lock();
+        let row: Option<(Option<String>, String)> = conn
+            .query_row(
+                "SELECT event_log, created_at FROM recordings WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((log, created_at)) = row else { return Ok(()) };
+        let mut events: Vec<serde_json::Value> = log
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let ms = DateTime::parse_from_rfc3339(&created_at)
+            .map(|t| (Utc::now() - t.with_timezone(&Utc)).num_milliseconds().max(0))
+            .unwrap_or(0);
+        events.push(serde_json::json!({ "ms": ms, "msg": msg }));
+        conn.execute(
+            "UPDATE recordings SET event_log = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&events)?, id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_error(&self, id: &str, error: &str) -> Result<()> {
         let conn = self.inner.lock();
         conn.execute(

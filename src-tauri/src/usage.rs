@@ -17,7 +17,20 @@ use crate::llm::TokenUsage;
 
 const FILENAME: &str = "usage.json";
 const DEEPGRAM_FREE_CREDIT_USD: f64 = 200.0;
-const DEEPGRAM_NOVA3_MULTILINGUAL_USD_PER_MIN: f64 = 0.0092;
+/// Pre-recorded Nova-3 Multilingual, pay-as-you-go (deepgram.com/pricing,
+/// 21 Dec 2026). Nova-3 runs multilingual when no language is set, which is
+/// this app's default. Speaker labels are included on pre-recorded audio.
+const DEEPGRAM_NOVA3_MULTILINGUAL_USD_PER_MIN: f64 = 0.0052;
+/// Deepgram's hosted Whisper Large, pre-recorded.
+const DEEPGRAM_WHISPER_USD_PER_MIN: f64 = 0.0048;
+
+fn deepgram_rate(model: &str) -> f64 {
+    if model.starts_with("whisper") {
+        DEEPGRAM_WHISPER_USD_PER_MIN
+    } else {
+        DEEPGRAM_NOVA3_MULTILINGUAL_USD_PER_MIN
+    }
+}
 const MAX_USAGE_DAYS: usize = 90;
 const SNAPSHOT_DAYS: usize = 14;
 
@@ -266,7 +279,7 @@ impl UsageTracker {
 
         let seconds = billable_seconds.max(0.0);
         let estimated_usd = if provider == "deepgram" {
-            let cost = (seconds / 60.0) * DEEPGRAM_NOVA3_MULTILINGUAL_USD_PER_MIN;
+            let cost = (seconds / 60.0) * deepgram_rate(model);
             g.today.deepgram_audio_seconds += seconds;
             g.today.deepgram_estimated_usd += cost;
             cost

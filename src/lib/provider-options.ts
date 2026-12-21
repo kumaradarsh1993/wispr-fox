@@ -14,13 +14,15 @@ export type ProviderOption = {
 };
 
 export const DEEPGRAM_FREE_CREDIT_USD = 200;
-export const DEEPGRAM_NOVA3_MULTILINGUAL_USD_PER_MIN = 0.0092;
+// Pre-recorded Nova-3 Multilingual, pay-as-you-go (deepgram.com/pricing, 21 Dec 2026).
+export const DEEPGRAM_NOVA3_MULTILINGUAL_USD_PER_MIN = 0.0052;
 
 export const STT_PROVIDERS: ProviderOption[] = [
   { id: "groq", label: "Groq", summary: "Whisper STT" },
   { id: "openai", label: "OpenAI", summary: "GPT transcription" },
-  { id: "deepgram", label: "Deepgram", summary: "Nova transcription" },
+  { id: "deepgram", label: "Deepgram", summary: "Nova and hosted Whisper" },
   { id: "elevenlabs", label: "ElevenLabs", summary: "Scribe transcription" },
+  { id: "gemini", label: "Gemini", summary: "Gemini Transcribe (uses your Gemini key)" },
 ];
 
 export const LLM_PROVIDERS: ProviderOption[] = [
@@ -31,8 +33,8 @@ export const LLM_PROVIDERS: ProviderOption[] = [
 
 export const STT_MODELS: Record<string, ProviderModel[]> = {
   groq: [
-    { id: "whisper-large-v3-turbo", label: "Whisper Turbo", quality: "Fast, strong default" },
-    { id: "whisper-large-v3", label: "Whisper Large v3", quality: "Slower, highest Whisper accuracy" },
+    { id: "whisper-large-v3", label: "Whisper Large v3", quality: "Recommended: highest Whisper accuracy" },
+    { id: "whisper-large-v3-turbo", label: "Whisper Turbo", quality: "Slightly faster; first fallback for Large v3" },
     // "distil-whisper-large-v3-en" removed 2026-07 — Groq retired the model
     // upstream (live-verified, see wispr-fox-android/HANDOVER.md "Desktop
     // parity ports"). Saved selections coerce via settings-store.svelte.ts.
@@ -45,14 +47,19 @@ export const STT_MODELS: Record<string, ProviderModel[]> = {
     { id: "whisper-1", label: "Whisper API", quality: "Legacy compatible fallback" },
   ],
   deepgram: [
-    { id: "nova-3", label: "Nova-3", quality: "Recommended Deepgram model" },
+    { id: "nova-3", label: "Nova-3", quality: "Fastest; Hindi + English mixed by default" },
+    { id: "whisper-large", label: "Whisper Large (v2)", quality: "Deepgram-hosted Whisper; speaker labels supported" },
     { id: "nova-2", label: "Nova-2", quality: "Stable fallback" },
   ],
   elevenlabs: [
-    { id: "scribe_v2", label: "Scribe v2", quality: "Recommended ElevenLabs STT" },
+    { id: "scribe_v3", label: "Scribe v3", quality: "Recommended; 27% fewer errors than v2 (ElevenLabs)" },
+    { id: "scribe_v2", label: "Scribe v2", quality: "Previous model" },
     // "scribe_v1" removed 2026-07 — ElevenLabs retired the model upstream
     // (live-verified, see wispr-fox-android/HANDOVER.md "Desktop parity
     // ports"). Saved selections coerce via settings-store.svelte.ts.
+  ],
+  gemini: [
+    { id: "gemini-transcribe-1", label: "Gemini Transcribe 1", quality: "Speaker labels up to 15 min; free tier lets Google use the audio" },
   ],
 };
 
@@ -76,17 +83,16 @@ export const LLM_MODELS: Record<string, ProviderModel[]> = {
     { id: "gpt-5.6-luna", label: "GPT-5.6 Luna", quality: "Cheapest and fastest" },
   ],
   gemini: [
-    { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", quality: "Latest stable Flash (default)" },
-    // 3.7 Flash and 3.5 Flash are deprecated and silently re-routed by Google
-    // (to 3.8 and 3.6), so they are no longer offered — checked 2026-10-19.
-    { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash", quality: "Previous stable Flash" },
-    { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", quality: "Fastest current stable model" },
-    { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash-Lite", quality: "Stable low-cost fallback" },
-    { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", quality: "Fast free-tier option" },
-    { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash-Lite", quality: "Lowest latency / quota friendly" },
-    { id: "gemini-3-flash-preview", label: "Gemini 3 Flash Preview", quality: "Preview, if listed for your key" },
-    { id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro Preview", quality: "Preview Pro, billing likely required" },
-    { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", quality: "Paid tier" },
+    // Checked 21 Dec 2026 against Google's models and pricing pages. Gemini 4
+    // Helium and Hydrogen have a free tier; Neon and Carbon are paid only.
+    // 2.5 Flash / Flash-Lite are retired (requests re-route to 3.5 Flash-Lite).
+    { id: "gemini-helium", label: "Gemini Helium", quality: "Newest free model, fast (default)" },
+    { id: "gemini-4-hydrogen", label: "Gemini Hydrogen", quality: "Gemini 4, free tier" },
+    { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", quality: "Previous-generation Flash, free tier" },
+    { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash", quality: "Older Flash" },
+    { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", quality: "Cheapest, fastest" },
+    { id: "gemini-3.1-flash-lite", label: "Gemini 3.1 Flash-Lite", quality: "Stable low-cost option" },
+    { id: "gemini-4-neon", label: "Gemini Neon", quality: "Paid tier only" },
   ],
 };
 
@@ -112,7 +118,9 @@ export function sttReady(secrets: SecretCheck | null, provider: string): boolean
         ? secrets.deepgram_stt
         : provider === "elevenlabs"
           ? secrets.elevenlabs_stt
-          : false;
+          : provider === "gemini"
+            ? Boolean(secrets.gemini)
+            : false;
 }
 
 export function llmReady(secrets: SecretCheck | null, provider: string): boolean {
@@ -185,7 +193,13 @@ export function shortModel(name: string | undefined): string {
   if (name.startsWith("gpt-4o-transcribe")) return "4o STT";
   if (name.startsWith("nova-3")) return "Nova-3";
   if (name.startsWith("nova-2")) return "Nova-2";
+  if (name.startsWith("scribe_v3")) return "Scribe v3";
   if (name.startsWith("scribe_v2")) return "Scribe v2";
+  if (name === "whisper-large") return "DG Whisper";
+  if (name === "gemini-transcribe-1") return "Gemini Transcribe";
+  if (name === "gemini-helium") return "Gemini Helium";
+  if (name === "gemini-4-hydrogen") return "Gemini Hydrogen";
+  if (name === "gemini-4-neon") return "Gemini Neon";
   if (name.startsWith("scribe_v1")) return "Scribe v1";
   if (name === "openai/gpt-oss-20b") return "GPT-OSS 20B";
   if (name === "openai/gpt-oss-120b") return "GPT-OSS 120B";

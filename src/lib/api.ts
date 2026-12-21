@@ -161,6 +161,10 @@ export interface AppSettings {
   device_name: string;
   /** Last answer to the upload dialog's first question. */
   upload_kind: "voice_note" | "conversation" | string;
+  /** Try the next engine when the chosen one fails (Groq limits, bad key…). */
+  stt_fallback: boolean;
+  /** Deepgram model used as the last fallback: "whisper-large" or "nova-3". */
+  stt_fallback_model: string;
 }
 
 /** Account / sync status (accounts + cross-device sync, v3.0.0). */

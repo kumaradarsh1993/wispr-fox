@@ -4,6 +4,7 @@
   import { goto } from "$app/navigation";
   import { api, type SecretCheck } from "$lib/api";
   import { history } from "$lib/history-store.svelte";
+  import { focusRequest } from "$lib/focus-request.svelte";
   import { settings } from "$lib/settings-store.svelte";
   import Disclosure from "$lib/ui/Disclosure.svelte";
   import {
@@ -57,14 +58,17 @@
   let cleanup = $state(false);
   let draft = $state(false);
 
-  // ── Conversation engine + options.
+  // ── Conversation engine + options. Keyed by provider + model because
+  // Deepgram offers two speaker engines.
   const SPEAKER_ENGINES = [
-    { provider: "deepgram", model: "nova-3", label: "Deepgram Nova-3", note: "Recommended. Speaker labels are a small add-on charge (~$0.002/min)." },
-    { provider: "elevenlabs", model: "scribe_v2", label: "ElevenLabs Scribe v2", note: "Speaker labels included at no extra charge." },
-    { provider: "openai", model: "gpt-4o-transcribe-diarize", label: "OpenAI GPT-4o Diarize", note: "Files over ~20 MB are refused; use Deepgram for long meetings." },
+    { id: "deepgram:nova-3", provider: "deepgram", model: "nova-3", label: "Deepgram Nova-3", note: "Recommended. Fast; handles Hindi and English mixed. Speaker labels are included on uploaded files." },
+    { id: "deepgram:whisper-large", provider: "deepgram", model: "whisper-large", label: "Deepgram Whisper Large (v2)", note: "Speakers and Whisper wording in one call. Deepgram's Whisper is v2, not v3, and slower; Deepgram stops a job after 10 minutes of processing." },
+    { id: "elevenlabs:scribe_v3", provider: "elevenlabs", model: "scribe_v3", label: "ElevenLabs Scribe v3", note: "Speaker labels on files up to 15 hours. 4.5 hours a month free; needs an ElevenLabs key." },
+    { id: "gemini:gemini-transcribe-1", provider: "gemini", model: "gemini-transcribe-1", label: "Gemini Transcribe 1", note: "Speaker labels only up to 15 minutes; longer files fall back to Deepgram. On Google's free tier, Google may use the audio to improve its products." },
+    { id: "openai:gpt-4o-transcribe-diarize", provider: "openai", model: "gpt-4o-transcribe-diarize", label: "OpenAI GPT-4o Diarize", note: "Files over ~20 MB are refused; use Deepgram for long meetings." },
   ];
-  let speakerEngine = $state("deepgram");
-  const speakerChoice = $derived(SPEAKER_ENGINES.find((e) => e.provider === speakerEngine) ?? SPEAKER_ENGINES[0]);
+  let speakerEngine = $state("deepgram:nova-3");
+  const speakerChoice = $derived(SPEAKER_ENGINES.find((e) => e.id === speakerEngine) ?? SPEAKER_ENGINES[0]);
   let accuracy = $state(false);
   let notes = $state(false);
   let optionsOpen = $state(false);
@@ -75,6 +79,8 @@
   type FileState = "queued" | "working" | "done" | "error";
   let statuses = $state<Record<string, FileState>>({});
   let errors = $state<Record<string, string>>({});
+  /** Record id each finished file produced, for "open what just finished". */
+  let doneIds = $state<Record<string, string>>({});
   let running = $state(false);
   let finished = $state(false);
   let finishedKind = $state<Kind>("voice_note");
@@ -88,6 +94,7 @@
       kind = forcedKind ?? savedKind();
       statuses = {};
       errors = {};
+      doneIds = {};
       finished = false;
       stageText = "";
       optionsOpen = false;
@@ -178,9 +185,9 @@
     paths = [];
   }
 
-  async function runOne(p: string) {
+  async function runOne(p: string): Promise<string> {
     if (kind === "conversation") {
-      await api.transcribeConversation(p, {
+      return await api.transcribeConversation(p, {
         speakersProvider: speakerChoice.provider,
         speakersModel: speakerChoice.model,
         accuracy,
@@ -191,7 +198,7 @@
     } else {
       // A voice note is one speaker: no speaker labels, no meeting notes, so
       // it lands on Home, never on Conversations.
-      await api.transcribeUpload(p, {
+      return await api.transcribeUpload(p, {
         sttProvider,
         sttModel,
         llmProvider: cleanup ? llmProvider : null,
@@ -221,7 +228,7 @@
       statuses = { ...statuses };
       stageText = "Starting…";
       try {
-        await runOne(p);
+        doneIds[p] = await runOne(p);
         statuses[p] = "done";
       } catch (e) {
         statuses[p] = "error";
@@ -229,6 +236,7 @@
       }
       statuses = { ...statuses };
       errors = { ...errors };
+      doneIds = { ...doneIds };
       await history.refresh();
       onDone?.();
     }
@@ -236,12 +244,28 @@
     running = false;
     finished = true;
     stageText = "";
+
+    // Everything worked: let the ticks read "Transcription done" for a beat,
+    // then take the user to what they made — one conversation opens in full,
+    // anything else is highlighted in its list. On a failure the dialog
+    // stays, so the error is readable.
+    if (errCount === 0 && doneCount > 0) {
+      setTimeout(() => {
+        if (open && finished) void openDestination();
+      }, 1200);
+    }
   }
 
   async function openDestination() {
-    const dest = finishedKind === "conversation" ? "/conversations" : "/history";
+    const conversation = finishedKind === "conversation";
+    const ids = Object.values(doneIds);
+    focusRequest.set({
+      page: conversation ? "conversations" : "history",
+      ids,
+      open: conversation && ids.length === 1,
+    });
     close();
-    await goto(dest);
+    await goto(conversation ? "/conversations" : "/history");
   }
 
   const doneCount = $derived(Object.values(statuses).filter((s) => s === "done").length);
@@ -331,7 +355,7 @@
               {:else if statuses[p] === "queued"}
                 <span class="fstate queued">Queued</span>
               {:else if statuses[p] === "done"}
-                <span class="fstate done">✓ Done</span>
+                <span class="fstate done">✓ Transcription done</span>
               {:else if statuses[p] === "error"}
                 <span class="fstate error" title={errors[p]}>Failed</span>
               {:else if !running}
@@ -372,8 +396,8 @@
             <div class="opt-row">
               <label class="opt-label" for="speaker-engine">Label speakers with</label>
               <select id="speaker-engine" bind:value={speakerEngine} disabled={running}>
-                {#each SPEAKER_ENGINES as e (e.provider)}
-                  <option value={e.provider}>{e.label}</option>
+                {#each SPEAKER_ENGINES as e (e.id)}
+                  <option value={e.id}>{e.label}</option>
                 {/each}
               </select>
               <em class="why">{speakerChoice.note} The whole file goes in one request so speaker labels stay consistent.</em>
@@ -381,7 +405,7 @@
             {#if accuracy}
               <div class="opt-row">
                 <span class="opt-label">Whisper transcript</span>
-                <em class="why">Groq Whisper Large v3.</em>
+                <em class="why">Groq Whisper Large v3, never Turbo. If Groq hits its free-tier limit part-way, Deepgram's Whisper does the rest.</em>
               </div>
             {/if}
             {#if notes}
@@ -429,6 +453,9 @@
                   {/each}
                 </select>
               </div>
+              {#if settings.s.stt_fallback}
+                <em class="why">If this engine fails or hits its limit, the next one takes over (Settings → Providers). Long files are sent in ~10-minute parts.</em>
+              {/if}
             </div>
             {#if cleanup}
               <div class="opt-row">
@@ -487,7 +514,7 @@
       <div class="foot-btns">
         {#if finished && doneCount > 0}
           <button class="ghost" onclick={openDestination}>
-            {finishedKind === "conversation" ? "Open Conversations" : "Open Home"}
+            {finishedKind === "conversation" ? (doneCount === 1 ? "Open conversation" : "Open Conversations") : "Open Home"}
           </button>
         {/if}
         <button class="ghost" onclick={close} disabled={running}>{finished ? "Close" : "Cancel"}</button>

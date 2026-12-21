@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { listen } from "@tauri-apps/api/event";
   import { writeText } from "@tauri-apps/plugin-clipboard-manager";
@@ -10,6 +10,7 @@
   import SpeakerLabelsDialog from "$lib/SpeakerLabelsDialog.svelte";
   import Button from "$lib/ui/Button.svelte";
   import Segmented from "$lib/ui/Segmented.svelte";
+  import { focusRequest, flashRow } from "$lib/focus-request.svelte";
   import {
     accuracyText,
     applySpeakerNames,
@@ -30,6 +31,8 @@
   let loading = $state(true);
   let search = $state("");
   let selectedId = $state<string | null>(null);
+  /** The row opened a bit in the list (not the full reader). */
+  let expandedId = $state<string | null>(null);
   let uploadOpen = $state(false);
   let stagedPaths = $state<string[]>([]);
   let dragActive = $state(false);
@@ -83,7 +86,7 @@
   }
 
   onMount(() => {
-    void refresh();
+    void refresh().then(applyFocus);
     const unsubs: (() => void)[] = [];
     listen("wispr:history_changed", () => void refresh()).then((u) => unsubs.push(u)).catch(() => {});
     onFlowState((s) => { if (s === "idle") void refresh(); }).then((u) => unsubs.push(u)).catch(() => {});
@@ -126,6 +129,116 @@
 
   let selected = $derived(list.find((r) => r.id === selectedId) ?? null);
 
+  // An upload just finished: open that one conversation in full, or
+  // highlight several in the list.
+  async function applyFocus() {
+    const req = focusRequest.take("conversations");
+    if (!req) return;
+    await refresh();
+    search = "";
+    const first = req.ids[0];
+    if (req.open && first) {
+      const rec = list.find((x) => x.id === first);
+      if (rec) {
+        openReader(rec);
+        return;
+      }
+    }
+    selectedId = null;
+    if (first) expandedId = first;
+    await tick();
+    setTimeout(() => req.ids.forEach((id) => flashRow(id)), 150);
+  }
+  $effect(() => {
+    if (focusRequest.req?.page === "conversations") void applyFocus();
+  });
+
+  // Newest first, under the same date headings as Home.
+  type Group = { label: string; items: Recording[] };
+  let grouped = $derived.by<Group[]>(() => {
+    const now = new Date();
+    const today = now.toDateString();
+    const y = new Date(now);
+    y.setDate(now.getDate() - 1);
+    const yesterday = y.toDateString();
+    const weekAgo = new Date(now);
+    weekAgo.setDate(now.getDate() - 7);
+    const label = (r: Recording) => {
+      const d = new Date(r.created_at);
+      if (d.toDateString() === today) return "Today";
+      if (d.toDateString() === yesterday) return "Yesterday";
+      if (d.getTime() > weekAgo.getTime()) return "Earlier this week";
+      if (d.getFullYear() === now.getFullYear()) return d.toLocaleDateString([], { month: "long" });
+      return d.toLocaleDateString([], { year: "numeric", month: "long" });
+    };
+    const sorted = [...filtered].sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at));
+    const groups: Group[] = [];
+    for (const r of sorted) {
+      const l = label(r);
+      const g = groups.at(-1);
+      if (g && g.label === l) g.items.push(r);
+      else groups.push({ label: l, items: [r] });
+    }
+    return groups;
+  });
+
+  function toggleRow(r: Recording) {
+    expandedId = expandedId === r.id ? null : r.id;
+  }
+
+  function plain(line: string): string {
+    return line.replace(/^#+\s*/, "").replace(/^[-*•]\s+/, "").replace(/\*\*/g, "").trim();
+  }
+
+  function cut(text: string, max: number): string {
+    const t = text.replace(/\s+/g, " ").trim();
+    return t.length > max ? `${t.slice(0, max).trimEnd()}…` : t;
+  }
+
+  /** The notes' summary paragraph, else the opening of the conversation. */
+  function summaryOf(r: Recording): string {
+    const names = speakerNames(r);
+    const notes = r.meeting_notes_text?.trim();
+    if (notes) {
+      const lines = applySpeakerNames(notes, names).split("\n").map(plain).filter(Boolean);
+      const at = lines.findIndex((l) => /^summary:?$/i.test(l));
+      const body = (at >= 0 ? lines.slice(at + 1) : lines).filter(
+        (l) => !/^(summary|key points|decisions|action items|next steps):?$/i.test(l),
+      );
+      const text = body.slice(0, 3).join(" ");
+      if (text) return cut(text, 420);
+    }
+    const turns = speakerTurns(r);
+    const opening = turns.length
+      ? turns.slice(0, 3).map((t) => `${namedSpeaker(t.speaker, names)}: ${t.text}`).join(" ")
+      : accuracyText(r) || r.transcript || "";
+    return cut(opening, 420);
+  }
+
+  /** A slice of the conversation for the opened row: the first turns only. */
+  function excerpt(r: Recording): { who: string; text: string }[] {
+    const names = speakerNames(r);
+    const turns = speakerTurns(r);
+    if (turns.length) {
+      return turns.slice(0, 6).map((t) => ({ who: namedSpeaker(t.speaker, names), text: cut(t.text, 320) }));
+    }
+    const w = accuracyText(r)?.trim();
+    return w ? [{ who: "Whisper", text: cut(w, 900) }] : [];
+  }
+
+  function moreTurns(r: Recording): number {
+    return Math.max(0, speakerTurns(r).length - 6);
+  }
+
+  function whenOf(r: Recording): string {
+    const d = new Date(r.created_at);
+    return (
+      d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" }) +
+      " · " +
+      d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    );
+  }
+
   // ── Formatting ───────────────────────────────────────────────────────
   function titleOf(r: Recording): string {
     return r.title?.trim() || "Conversation";
@@ -147,17 +260,6 @@
     const names = speakerNames(r);
     return speakerLabels(r).map((l) => namedSpeaker(l, names));
   }
-  /** First 2 lines of the notes (markup stripped), else of the transcript. */
-  function preview(r: Recording): string {
-    const names = speakerNames(r);
-    const source = r.meeting_notes_text?.trim() || speakerTurns(r).map((t) => `${namedSpeaker(t.speaker, names)}: ${t.text}`).join("\n") || accuracyText(r) || "";
-    const lines = applySpeakerNames(source, names)
-      .split("\n")
-      .map((l) => l.replace(/^#+\s*/, "").replace(/^[-*]\s+/, "").replace(/\*\*/g, "").trim())
-      .filter((l) => l && !/^(summary|key points)$/i.test(l));
-    return lines.slice(0, 2).join(" · ");
-  }
-
   const PASS_LABEL: Record<PassName, string> = { speakers: "Speakers", accuracy: "Whisper", notes: "Notes" };
   const PASS_ORDER: PassName[] = ["speakers", "accuracy", "notes"];
 
@@ -456,22 +558,49 @@
     {:else if filtered.length === 0}
       <div class="empty"><p class="empty-title">Nothing matches</p></div>
     {:else}
-      <div class="cards">
-        {#each filtered as r (r.id)}
-          {@const status = statusLine(r)}
-          <button class="card" onclick={() => openReader(r)}>
-            <span class="card-top">
-              <span class="card-title">{titleOf(r)}</span>
-              <span class="card-meta">{dateOf(r)}{#if lengthOf(r)} · {lengthOf(r)}{/if}</span>
-            </span>
-            {#if chips(r).length}
-              <span class="chips">
-                {#each chips(r) as c, i (i)}<span class="chip static">{c}</span>{/each}
-              </span>
-            {/if}
-            {#if preview(r)}<span class="card-preview">{preview(r)}</span>{/if}
-            {#if status}<span class="card-status" data-tone={status.tone}>{status.text}</span>{/if}
-          </button>
+      <div class="rows">
+        {#each grouped as group (group.label)}
+          <div class="date-divider">
+            <span class="date-label">{group.label}</span>
+            <span class="date-count">{group.items.length}</span>
+          </div>
+          {#each group.items as r (r.id)}
+            {@const status = statusLine(r)}
+            {@const isOpen = expandedId === r.id}
+            {@const summary = summaryOf(r)}
+            <article class="row" class:expanded={isOpen} class:failed={status?.tone === "error"} data-rec-id={r.id}>
+              <button class="row-head" aria-expanded={isOpen} onclick={() => toggleRow(r)}>
+                <span class="row-title" class:untitled={!r.title}>{titleOf(r)}</span>
+                {#if chips(r).length > 1}<span class="row-chip">{chips(r).length} speakers</span>{/if}
+                <span class="row-spacer"></span>
+                {#if lengthOf(r)}<span class="row-dur">{lengthOf(r)}</span>{/if}
+                <span class="row-when">{whenOf(r)}</span>
+              </button>
+              {#if summary}
+                <p class="row-summary" class:clamped={!isOpen}>{summary}</p>
+              {/if}
+              {#if status}<p class="row-status" data-tone={status.tone}>{status.text}</p>{/if}
+              {#if isOpen}
+                <div class="row-more">
+                  {#if chips(r).length}
+                    <span class="chips">{#each chips(r) as c, i (i)}<span class="chip static">{c}</span>{/each}</span>
+                  {/if}
+                  {#if excerpt(r).length}
+                    <div class="excerpt">
+                      {#each excerpt(r) as t, i (i)}
+                        <div class="ex-turn"><strong>{t.who}</strong><p>{t.text}</p></div>
+                      {/each}
+                      {#if moreTurns(r) > 0}<p class="ex-more">…and {moreTurns(r)} more turns</p>{/if}
+                    </div>
+                  {/if}
+                  <div class="row-actions">
+                    <Button tone="primary" size="sm" onclick={() => openReader(r)}>Open conversation</Button>
+                    {#if engineLine(r)}<span class="row-engines">{engineLine(r)}</span>{/if}
+                  </div>
+                </div>
+              {/if}
+            </article>
+          {/each}
         {/each}
       </div>
     {/if}
@@ -530,51 +659,141 @@
   }
   .search:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-fade); }
 
-  /* Cards: a different kind of object from a Home dictation card — a left
-     accent rule, a speaker chip row and a notes preview. */
-  .cards {
-    display: grid;
-    grid-template-columns: 1fr;
-    gap: var(--sp-3);
-    padding: 4px 28px 40px;
-  }
-  @container convos (min-width: 860px) {
-    .cards { grid-template-columns: 1fr 1fr; }
-  }
-  .card {
+  /* One list, newest first, laid out like Home's cards so the two pages read
+     the same, but tinted blue with a blue rule so a conversation is never
+     mistaken for a dictation at a glance. */
+  .rows {
+    --convo: #3d7fc2;
     display: flex;
     flex-direction: column;
-    gap: var(--sp-2);
-    text-align: left;
-    padding: var(--sp-4) var(--sp-4) var(--sp-4) calc(var(--sp-4) + 2px);
-    background: var(--bg-card);
-    border: 1px solid var(--border);
-    border-left: 4px solid var(--accent);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-xs);
-    color: inherit;
-    font-family: inherit;
-    cursor: pointer;
+    gap: 10px;
+    padding: 2px 24px 40px;
+  }
+  .date-divider {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 4px 2px;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--bg-surface);
+  }
+  .date-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  .date-count {
+    font-size: 10px;
+    color: var(--text-secondary);
+    background: var(--bg-subtle);
+    padding: 1px 7px;
+    border-radius: 9999px;
+  }
+  .row {
+    display: flex;
+    flex-direction: column;
+    padding: 13px 16px 13px 14px;
+    background: color-mix(in srgb, var(--bg-card) 88%, var(--convo) 12%);
+    color: var(--text-primary);
+    border: 1px solid color-mix(in srgb, var(--border) 70%, var(--convo) 30%);
+    border-left: 4px solid var(--convo);
+    border-radius: 14px;
     transition: box-shadow 120ms ease, transform 120ms ease;
   }
-  .card:hover { box-shadow: 0 6px 20px rgba(60, 40, 15, 0.12); transform: translateY(-1px); }
-  .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .card-top { display: flex; flex-direction: column; gap: 2px; }
-  .card-title { font-size: var(--fs-md); font-weight: 700; color: var(--text-primary); }
-  .card-meta { font-size: var(--fs-xs); color: var(--text-secondary); }
-  .card-preview {
-    font-size: var(--fs-sm);
+  .row:hover { box-shadow: var(--shadow-sm); transform: translateY(-1px); }
+  .row.failed { border-left-color: var(--danger); }
+  .row.expanded { padding-bottom: 16px; }
+  .row-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 0;
+    background: transparent;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .row-head:focus-visible { outline: 2px solid var(--convo); outline-offset: 3px; border-radius: 6px; }
+  .row-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .row-title.untitled { font-weight: 500; font-style: italic; color: var(--text-secondary); }
+  .row-chip {
+    flex-shrink: 0;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--convo);
+    background: color-mix(in srgb, var(--bg-card) 80%, var(--convo) 20%);
+  }
+  .row-spacer { flex: 1 1 auto; min-width: 8px; }
+  .row-dur,
+  .row-when {
+    flex-shrink: 0;
+    font-size: 12px;
     color: var(--text-secondary);
-    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+  }
+  .row-when { font-weight: 500; }
+  .row-summary {
+    margin: 8px 0 0;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
+  .row-summary.clamped {
     display: -webkit-box;
     -webkit-line-clamp: 2;
     line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
-  .card-status { font-size: var(--fs-xs); font-weight: 600; }
-  .card-status[data-tone="busy"] { color: var(--accent); }
-  .card-status[data-tone="error"] { color: var(--danger); }
+  .row.expanded .row-summary { color: var(--text-primary); }
+  .row-status { margin: 6px 0 0; font-size: var(--fs-xs); font-weight: 600; }
+  .row-status[data-tone="busy"] { color: var(--convo); }
+  .row-status[data-tone="error"] { color: var(--danger); }
+  .row-more { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+  .excerpt {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 320px;
+    overflow-y: auto;
+    padding: 10px 12px;
+    background: var(--bg-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .ex-turn { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; }
+  .ex-turn strong { font-size: 11px; line-height: 1.6; color: var(--convo); }
+  .ex-turn p { margin: 0; font-size: 13.5px; line-height: 1.6; }
+  .ex-more { margin: 0; font-size: var(--fs-xs); color: var(--text-secondary); }
+  .row-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .row-engines { font-size: var(--fs-xs); color: var(--text-secondary); }
+  .row:global(.just-done) { animation: convo-just-done 0.85s ease-in-out 3; }
+  @keyframes convo-just-done {
+    0%,
+    100% { box-shadow: 0 0 0 0 transparent; }
+    50% { box-shadow: 0 0 0 3px var(--convo); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .row:global(.just-done) { animation: none; outline: 2px solid var(--convo); }
+  }
 
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip {
@@ -752,7 +971,8 @@
 
   @container convos (max-width: 560px) {
     .list-head, .reader-head { padding: 18px 16px 10px; flex-wrap: wrap; }
-    .cards, .reader-body { padding-inline: 16px; }
+    .rows, .reader-body { padding-inline: 16px; }
+    .row-when { display: none; }
   }
   .spin { animation: sync-spin 0.9s linear infinite; }
   @keyframes sync-spin { to { transform: rotate(360deg); } }

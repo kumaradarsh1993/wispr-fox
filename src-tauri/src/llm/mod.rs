@@ -69,3 +69,99 @@ pub trait LlmProvider: Send + Sync {
         temperature: f32,
     ) -> Result<LlmOutput, LlmError>;
 }
+
+/// A provider with a second provider behind it. When the first one fails —
+/// Groq's free tier refuses anything over 8,000 tokens a minute on GPT-OSS
+/// (a 10-minute transcript is enough) and caps it at 100 requests a day — the
+/// same request goes to the backup instead of handing back the raw text.
+pub struct FallbackLlm {
+    pub primary: Box<dyn LlmProvider>,
+    pub backup: Box<dyn LlmProvider>,
+}
+
+#[async_trait]
+impl LlmProvider for FallbackLlm {
+    fn name(&self) -> &'static str {
+        self.primary.name()
+    }
+
+    /// Room for a fast failure on the first provider plus a full answer from
+    /// the second.
+    fn timeout_hint(&self) -> std::time::Duration {
+        self.primary.timeout_hint() + self.backup.timeout_hint()
+    }
+
+    async fn complete(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f32,
+    ) -> Result<LlmOutput, LlmError> {
+        match self.primary.complete(system, user, temperature).await {
+            Ok(out) => Ok(out),
+            Err(first) => {
+                tracing::warn!(
+                    primary = self.primary.name(),
+                    backup = self.backup.name(),
+                    error = %first,
+                    "LLM request failed; trying the backup provider"
+                );
+                self.backup.complete(system, user, temperature).await.map_err(|second| {
+                    LlmError::Network(format!(
+                        "{} failed ({first}); {} failed too ({second})",
+                        self.primary.name(),
+                        self.backup.name()
+                    ))
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    struct Fixed(&'static str, Result<&'static str, u16>);
+
+    #[async_trait]
+    impl LlmProvider for Fixed {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        async fn complete(&self, _: &str, _: &str, _: f32) -> Result<LlmOutput, LlmError> {
+            match self.1 {
+                Ok(t) => Ok(LlmOutput { text: t.into(), usage: None }),
+                Err(status) => Err(LlmError::Http { status, body: "nope".into() }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_answers_when_the_primary_fails() {
+        let f = FallbackLlm {
+            primary: Box::new(Fixed("groq", Err(413))),
+            backup: Box::new(Fixed("gemini", Ok("cleaned"))),
+        };
+        assert_eq!(f.complete("s", "u", 0.2).await.unwrap().text, "cleaned");
+    }
+
+    #[tokio::test]
+    async fn primary_answer_wins() {
+        let f = FallbackLlm {
+            primary: Box::new(Fixed("groq", Ok("fast"))),
+            backup: Box::new(Fixed("gemini", Ok("slow"))),
+        };
+        assert_eq!(f.complete("s", "u", 0.2).await.unwrap().text, "fast");
+    }
+
+    #[tokio::test]
+    async fn both_failing_names_both() {
+        let f = FallbackLlm {
+            primary: Box::new(Fixed("groq", Err(429))),
+            backup: Box::new(Fixed("gemini", Err(503))),
+        };
+        let e = f.complete("s", "u", 0.2).await.err().unwrap().to_string();
+        assert!(e.contains("groq failed") && e.contains("gemini failed too"), "{e}");
+    }
+}

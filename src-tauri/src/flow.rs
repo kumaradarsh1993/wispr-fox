@@ -21,8 +21,10 @@ use crate::inject;
 use crate::llm::{gemini::GeminiLlm, groq::GroqLlm, openai::OpenAiLlm, ClippyMode, LlmProvider};
 use crate::secrets::{self, SecretKey};
 use crate::settings::{AppSettings, Mode};
+use crate::stt::chain::{self as stt_chain, ChainEvent, ChainOutcome, Engine};
 use crate::stt::{
-    deepgram::DeepgramStt, elevenlabs::ElevenLabsStt, groq::GroqStt, openai::OpenAiStt, SttProvider,
+    deepgram::DeepgramStt, elevenlabs::ElevenLabsStt, gemini::GeminiStt, groq::GroqStt,
+    openai::OpenAiStt, SttProvider,
 };
 use crate::usage::UsageTracker;
 
@@ -111,6 +113,13 @@ fn user_friendly_error(raw: &str) -> String {
     }
     if s.contains("recording too short") {
         return "Recording too short — hold the hotkey longer.".to_string();
+    }
+    // The fallback chain ran out of engines: say which ones and why, instead
+    // of blaming whichever provider name happens to appear first.
+    if let Some(at) = raw.find("every engine failed — ") {
+        let tail = &raw[at + "every engine failed — ".len()..];
+        let tried = tail.split(". Last error").next().unwrap_or(tail).trim();
+        return format!("Transcription failed on every engine — {tried}. Retry from History.");
     }
     if s.contains("injection") || s.contains("clipboard") {
         return "Couldn't paste — text is on the clipboard, press Ctrl+V manually.".to_string();
@@ -219,9 +228,38 @@ fn mode_to_str(m: Mode) -> &'static str {
     }
 }
 
-/// Construct an LLM provider client for the user-chosen `provider_id`.
-/// Falls back to Groq if the id is unrecognised (e.g. stale settings).
+/// Construct an LLM client for `provider_id`, with a backup from another
+/// provider behind it when that provider's key is saved: Groq is backed by
+/// Gemini, and Gemini or OpenAI by Groq (OpenAI prefers Gemini). Cleanup,
+/// drafts, meeting notes and titles all come through here, so a Groq rate
+/// limit or its 8,000-tokens-a-minute cap no longer hands back raw text.
 fn build_llm_provider(provider_id: &str, model: String) -> Result<Box<dyn LlmProvider>> {
+    let primary = build_single_llm(provider_id, model)?;
+    let has = |k: SecretKey| secrets::get(k).ok().flatten().is_some();
+    let backup = match primary.name() {
+        "groq" if has(SecretKey::GeminiLlm) => {
+            build_single_llm("gemini", crate::llm::gemini::DEFAULT_MODEL.to_string()).ok()
+        }
+        "gemini" if has(SecretKey::GroqLlm) || has(SecretKey::GroqStt) => {
+            build_single_llm("groq", crate::llm::groq::DEFAULT_ADVANCED_MODEL.to_string()).ok()
+        }
+        "openai" if has(SecretKey::GeminiLlm) => {
+            build_single_llm("gemini", crate::llm::gemini::DEFAULT_MODEL.to_string()).ok()
+        }
+        "openai" if has(SecretKey::GroqLlm) || has(SecretKey::GroqStt) => {
+            build_single_llm("groq", crate::llm::groq::DEFAULT_ADVANCED_MODEL.to_string()).ok()
+        }
+        _ => None,
+    };
+    Ok(match backup {
+        Some(backup) => Box::new(crate::llm::FallbackLlm { primary, backup }),
+        None => primary,
+    })
+}
+
+/// One provider's client, no backup. Falls back to Groq if the id is
+/// unrecognised (e.g. stale settings).
+fn build_single_llm(provider_id: &str, model: String) -> Result<Box<dyn LlmProvider>> {
     match provider_id {
         "gemini" => {
             let key = secrets::get(SecretKey::GeminiLlm)?.ok_or_else(|| {
@@ -324,6 +362,39 @@ async fn generate_title(text: &str, provider: &str, model: &str) -> Result<Optio
     Ok(Some(title.chars().take(80).collect()))
 }
 
+/// Name a finished recording in the background. A failure is written to the
+/// row's event log (after a short wait, so the run's own log has been saved
+/// first) instead of disappearing, and the History card shows "Untitled".
+fn spawn_title(
+    history: History,
+    app: AppHandle,
+    record_id: String,
+    text: String,
+    provider: String,
+    model: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        match generate_title(&text, &provider, &model).await {
+            Ok(Some(title)) => {
+                if let Err(e) = history.set_title(&record_id, &title) {
+                    tracing::warn!("auto-title: db write failed (non-fatal): {e:#}");
+                } else {
+                    let _ = app.emit("wispr:history_changed", ());
+                }
+            }
+            Ok(None) => {} // too short to be worth naming
+            Err(e) => {
+                let line = format!("{e:#}");
+                tracing::warn!("auto-title failed (non-fatal): {line}");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let first = line.lines().next().unwrap_or("error").chars().take(240).collect::<String>();
+                let _ = history.append_event(&record_id, &format!("title FAILED · {provider} {model} · {first}"));
+                let _ = app.emit("wispr:history_changed", ());
+            }
+        }
+    });
+}
+
 fn selected_model_or(default_model: &str, current: &str, provider_models: &[&str]) -> String {
     if provider_models.iter().any(|m| *m == current) {
         current.to_string()
@@ -332,17 +403,18 @@ fn selected_model_or(default_model: &str, current: &str, provider_models: &[&str
     }
 }
 
-/// Construct an STT provider client for the user-chosen `stt_provider`.
-/// Unknown/stale settings fall back to Groq to preserve existing installs.
-fn build_stt_provider(settings: &AppSettings) -> Result<Box<dyn SttProvider>> {
+/// Groq's two Whisper models. Each has its own free-tier audio budget.
+const GROQ_LARGE: &str = "whisper-large-v3";
+const GROQ_TURBO: &str = "whisper-large-v3-turbo";
+
+/// The provider id and model a settings snapshot resolves to, after the same
+/// clean-up `build_stt_provider` applies (unknown or retired model ids map to
+/// the provider default). Unknown providers resolve to Groq.
+fn resolve_stt(settings: &AppSettings) -> (&'static str, String) {
     match settings.stt_provider.as_str() {
-        "openai" => {
-            let key = secrets::get(SecretKey::OpenAiStt)?
-                .or_else(|| secrets::get(SecretKey::OpenAiLlm).ok().flatten())
-                .ok_or_else(|| {
-                    anyhow!("no OpenAI STT key - open Settings -> Providers & API keys")
-                })?;
-            let model = selected_model_or(
+        "openai" => (
+            "openai",
+            selected_model_or(
                 crate::stt::openai::DEFAULT_MODEL,
                 &settings.stt_model,
                 &[
@@ -352,47 +424,188 @@ fn build_stt_provider(settings: &AppSettings) -> Result<Box<dyn SttProvider>> {
                     "gpt-4o-mini-transcribe",
                     "whisper-1",
                 ],
-            );
+            ),
+        ),
+        "deepgram" => (
+            "deepgram",
+            if crate::stt::deepgram::is_supported_model(&settings.stt_model) {
+                settings.stt_model.clone()
+            } else {
+                crate::stt::deepgram::DEFAULT_MODEL.to_string()
+            },
+        ),
+        "elevenlabs" => (
+            "elevenlabs",
+            if settings.stt_model.starts_with("scribe_") {
+                settings.stt_model.clone()
+            } else {
+                crate::stt::elevenlabs::DEFAULT_MODEL.to_string()
+            },
+        ),
+        "gemini" => ("gemini", crate::stt::gemini::DEFAULT_MODEL.to_string()),
+        // distil-whisper-large-v3-en was retired by Groq; saved picks of it
+        // land on Large v3, the default.
+        _ => ("groq", selected_model_or(GROQ_LARGE, &settings.stt_model, &[GROQ_LARGE, GROQ_TURBO])),
+    }
+}
+
+/// Construct an STT provider client for the user-chosen `stt_provider`.
+/// Unknown/stale settings fall back to Groq to preserve existing installs.
+fn build_stt_provider(settings: &AppSettings) -> Result<Box<dyn SttProvider>> {
+    let (provider, model) = resolve_stt(settings);
+    match provider {
+        "openai" => {
+            let key = secrets::get(SecretKey::OpenAiStt)?
+                .or_else(|| secrets::get(SecretKey::OpenAiLlm).ok().flatten())
+                .ok_or_else(|| {
+                    anyhow!("no OpenAI STT key - open Settings -> Providers & API keys")
+                })?;
             Ok(Box::new(OpenAiStt::with_model(key, model)))
         }
         "deepgram" => {
             let key = secrets::get(SecretKey::DeepgramStt)?.ok_or_else(|| {
                 anyhow!("no Deepgram STT key - open Settings -> Providers & API keys")
             })?;
-            let model = if settings.stt_model.starts_with("nova-") {
-                settings.stt_model.clone()
-            } else {
-                crate::stt::deepgram::DEFAULT_MODEL.to_string()
-            };
             Ok(Box::new(DeepgramStt::with_model(key, model)))
         }
         "elevenlabs" => {
             let key = secrets::get(SecretKey::ElevenLabsStt)?.ok_or_else(|| {
                 anyhow!("no ElevenLabs STT key - open Settings -> Providers & API keys")
             })?;
-            let model = if settings.stt_model.starts_with("scribe_") {
-                settings.stt_model.clone()
-            } else {
-                crate::stt::elevenlabs::DEFAULT_MODEL.to_string()
-            };
             Ok(Box::new(ElevenLabsStt::with_model(key, model)))
+        }
+        "gemini" => {
+            // Gemini Transcribe uses the same Google API key as Gemini cleanup.
+            let key = secrets::get(SecretKey::GeminiLlm)?.ok_or_else(|| {
+                anyhow!("no Gemini API key - open Settings -> Providers & API keys")
+            })?;
+            Ok(Box::new(GeminiStt::with_model(key, model)))
         }
         _ => {
             let key = secrets::get(SecretKey::GroqStt)?.ok_or_else(|| {
                 anyhow!("no Groq STT key - open Settings -> Providers & API keys")
             })?;
-            let model = selected_model_or(
-                "whisper-large-v3-turbo",
-                &settings.stt_model,
-                &[
-                    "whisper-large-v3-turbo",
-                    "whisper-large-v3",
-                    "distil-whisper-large-v3-en",
-                ],
-            );
             Ok(Box::new(GroqStt::with_model(key, model)))
         }
     }
+}
+
+/// A fallback engine, or `None` when its key isn't saved.
+fn optional_engine(provider: &str, model: &str) -> Option<Engine> {
+    let stt: Box<dyn SttProvider> = match provider {
+        "groq" => Box::new(GroqStt::with_model(
+            secrets::get(SecretKey::GroqStt).ok().flatten()?,
+            model.to_string(),
+        )),
+        "deepgram" => Box::new(DeepgramStt::with_model(
+            secrets::get(SecretKey::DeepgramStt).ok().flatten()?,
+            model.to_string(),
+        )),
+        "gemini" => Box::new(GeminiStt::with_model(
+            secrets::get(SecretKey::GeminiLlm).ok().flatten()?,
+            model.to_string(),
+        )),
+        _ => return None,
+    };
+    Some(Engine { stt, provider: provider.to_string(), model: model.to_string() })
+}
+
+/// The Deepgram model used as the last fallback.
+fn fallback_deepgram_model(s: &AppSettings) -> &str {
+    if crate::stt::deepgram::is_supported_model(&s.stt_fallback_model) {
+        &s.stt_fallback_model
+    } else {
+        crate::stt::deepgram::WHISPER_MODEL
+    }
+}
+
+/// The engines plain transcription tries, in order: dictation, voice-note
+/// uploads and reruns without speaker labels.
+///
+/// With Groq selected (the default): the chosen Groq Whisper model, then the
+/// other Groq Whisper model (its own free-tier budget), then Deepgram, which
+/// is paid from the account's credit. With another engine selected, it goes
+/// first and Groq Large v3, then Turbo, follow. Engines without a saved key
+/// are left out. `stt_fallback = false` keeps only the chosen engine.
+fn build_stt_chain(settings: &AppSettings) -> Result<Vec<Engine>> {
+    let (provider, model) = resolve_stt(settings);
+    let mut engines = vec![Engine {
+        stt: build_stt_provider(settings)?,
+        provider: provider.to_string(),
+        model: model.clone(),
+    }];
+    if !settings.stt_fallback {
+        return Ok(engines);
+    }
+    let deepgram_model = fallback_deepgram_model(settings).to_string();
+    let candidates: Vec<(&str, String)> = if provider == "groq" {
+        let other = if model == GROQ_TURBO { GROQ_LARGE } else { GROQ_TURBO };
+        vec![("groq", other.to_string()), ("deepgram", deepgram_model)]
+    } else {
+        vec![("groq", GROQ_LARGE.to_string()), ("groq", GROQ_TURBO.to_string()), ("deepgram", deepgram_model)]
+    };
+    for (p, m) in candidates {
+        // Same provider as a failed non-Groq primary usually fails the same
+        // way (key, credit), so don't spend a request on it.
+        if provider != "groq" && p == provider {
+            continue;
+        }
+        if engines.iter().any(|e| e.provider == p && e.model == m) {
+            continue;
+        }
+        if let Some(e) = optional_engine(p, &m) {
+            engines.push(e);
+        }
+    }
+    Ok(engines)
+}
+
+/// Engines for a conversation's Whisper transcript: Groq Whisper Large v3,
+/// then Deepgram's hosted Whisper. Never Turbo: conversations always get the
+/// most accurate Whisper available.
+fn build_accuracy_chain(settings: &AppSettings) -> std::result::Result<Vec<Engine>, String> {
+    let mut engines = Vec::new();
+    if let Some(e) = optional_engine("groq", GROQ_LARGE) {
+        engines.push(e);
+    }
+    if settings.stt_fallback || engines.is_empty() {
+        if let Some(e) = optional_engine("deepgram", crate::stt::deepgram::WHISPER_MODEL) {
+            engines.push(e);
+        }
+    }
+    if engines.is_empty() {
+        return Err("no Groq or Deepgram key — add one in Settings → Providers".to_string());
+    }
+    Ok(engines)
+}
+
+/// " · then Groq Whisper Large v3 Turbo → Deepgram Whisper Large" for the
+/// event log, or "" when there is no fallback.
+fn fallback_note(engines: &[Engine]) -> String {
+    if engines.len() < 2 {
+        return String::new();
+    }
+    let rest = engines[1..].iter().map(|e| e.label()).collect::<Vec<_>>().join(" → ");
+    format!(" · then {rest}")
+}
+
+/// One request's deadline inside a chain, for a part of `bytes`. Covers the
+/// Groq client's own retries on a flaky network (3 × 30 s) and the size-scaled
+/// upload time, so a hung engine hands over instead of eating the whole run.
+fn chain_attempt_timeout(bytes: u64) -> std::time::Duration {
+    (crate::stt::scaled_request_timeout(bytes) + std::time::Duration::from_secs(30))
+        .max(std::time::Duration::from_secs(100))
+}
+
+/// Outer cap for a whole chain run: every part once, plus one extra attempt
+/// per engine change.
+fn chain_total_timeout(parts: &[PathBuf], engines: usize) -> std::time::Duration {
+    let biggest = parts
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+        .max()
+        .unwrap_or(0);
+    chain_attempt_timeout(biggest) * (parts.len() + engines.saturating_sub(1)).max(1) as u32
 }
 
 /// Lightweight per-recording flight recorder. Collects timestamped one-line
@@ -419,6 +632,12 @@ impl Timeline {
 
     fn mark(&mut self, msg: impl Into<String>) {
         let ms = self.start.elapsed().as_millis() as u64;
+        self.mark_at(ms, msg);
+    }
+
+    /// Record an event that happened `ms` after the start, for events
+    /// collected while the timeline itself was borrowed elsewhere.
+    fn mark_at(&mut self, ms: u64, msg: impl Into<String>) {
         self.events
             .push(serde_json::json!({ "ms": ms, "msg": msg.into() }));
     }
@@ -1559,10 +1778,11 @@ impl Flow {
         self.history
             .update_status(&record_id, Status::Transcribing)?;
 
-        // Provider-specific key lookup happens in build_stt_provider().
+        // Provider-specific key lookup happens in build_stt_provider(); the
+        // chain adds the fallback engines that have a saved key.
         let stt_settings = self.settings();
-        let stt = build_stt_provider(&stt_settings)?;
-        let stt_name = stt.name();
+        let engines = build_stt_chain(&stt_settings)?;
+        let stt_name = engines[0].stt.name();
         // Tell the floater which service is doing the transcription so its
         // bubble can read "transcribing · Groq" — and so a stall is clearly
         // attributable rather than a mystery spinner.
@@ -1730,22 +1950,20 @@ impl Flow {
         );
 
         tl.mark(format!(
-            "STT request → {} ({})",
+            "STT request → {} ({}){}",
             pretty_provider(stt_name),
-            stt_settings.stt_model
+            engines[0].model,
+            fallback_note(&engines)
         ));
 
-        // 120s hard cap on STT. Single-request Whisper rarely takes more
-        // than ~15s for 5-min audio; the wider ceiling accommodates the
-        // multi-chunk path (files > 20 MB get split and transcribed
-        // sequentially, ~3-6s per chunk). Beyond 120s something is wrong
-        // (DNS hang, upstream stall) and we'd rather surface an error than
-        // let Clippy spin forever. reqwest itself doesn't apply a default
-        // request timeout, so without this the call could hang indefinitely.
+        // Each engine attempt has its own deadline (`chain_attempt_timeout`)
+        // so a stalled engine hands over to the next one, and the whole run
+        // is capped too: something wedged surfaces as an error instead of a
+        // floater that spins forever.
         //
         // The STT wall-time is the single most useful debugging number, so we
         // measure it explicitly and record it on the timeline for EVERY outcome
-        // (ok / provider error / 120s timeout) before propagating.
+        // before propagating.
         let stt_t0 = std::time::Instant::now();
         // Live dictation never diarizes — it's one person talking into their
         // own mic, and the surcharge/latency would buy nothing. Diarization is
@@ -1754,48 +1972,57 @@ impl Flow {
             language: stt_settings.language_hint.clone(),
             diarize: false,
         };
-        let stt_future = stt.transcribe(&stt_input, &stt_opts);
-        let stt_result = tokio::time::timeout(std::time::Duration::from_secs(120), stt_future).await;
+        // Tell the floater about every engine change while it happens: "Groq
+        // Whisper Large v3 failed (hourly audio limit). Trying … Turbo…".
+        let app_for_events = app.clone();
+        let notify = move |e: &ChainEvent| {
+            if let ChainEvent::Fallback { to_provider, .. } = e {
+                let _ = app_for_events.emit("wispr:clippy_message", e.message());
+                let _ = app_for_events.emit("wispr:stt_provider", to_provider.as_str());
+            }
+        };
+        let stt_result = self
+            .run_stt_chain(&engines, &stt_input, &stt_opts, &mut tl, &notify)
+            .await;
         let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
         tl.stt_ms = Some(stt_elapsed);
 
-        let transcript = match stt_result {
-            Err(_) => {
-                tl.mark(format!("STT TIMED OUT after {stt_elapsed}ms (120s cap)"));
-                self.persist_timeline(&record_id, &tl);
-                return Err(anyhow!(
-                    "Whisper STT timed out after 120s — check network or try a shorter clip"
-                ));
-            }
-            Ok(Err(e)) => {
+        let outcome = match stt_result {
+            Err(e) => {
                 tl.mark(format!(
                     "STT FAILED after {stt_elapsed}ms · {}",
-                    e.to_string().lines().next().unwrap_or("error")
+                    e.lines().next().unwrap_or("error")
                 ));
                 self.persist_timeline(&record_id, &tl);
-                return Err(anyhow::Error::new(e)).with_context(|| {
+                return Err(anyhow!("{e}")).with_context(|| {
                     format!(
                         "{provider} transcription request",
                         provider = pretty_provider(stt_name)
                     )
                 });
             }
-            Ok(Ok(t)) => {
-                // Provider-reported processed duration is the third leg of the
-                // triangulation: if the WAV held 180s but the provider only
-                // processed 32s, the truncation happened in upload/transport
-                // rather than capture. Deepgram returns this; others may not.
-                let processed = t
-                    .duration_seconds
-                    .map(|d| format!(" · provider processed {d:.1}s"))
-                    .unwrap_or_default();
-                tl.mark(format!(
-                    "STT ok · {stt_elapsed}ms · {} chars{processed}",
-                    t.text.chars().count()
-                ));
-                t
-            }
+            Ok(o) => o,
         };
+        if outcome.fell_back() {
+            let _ = app.emit(
+                "wispr:clippy_message",
+                format!("Transcribed with {}", outcome.summary()),
+            );
+        }
+        let stt_name = outcome.provider().to_string();
+        let transcript = outcome.transcript;
+        // Provider-reported processed duration is the third leg of the
+        // triangulation: if the WAV held 180s but the provider only processed
+        // 32s, the truncation happened in upload/transport rather than
+        // capture. Usage was recorded per part inside `run_stt_chain`.
+        let processed = transcript
+            .duration_seconds
+            .map(|d| format!(" · provider processed {d:.1}s"))
+            .unwrap_or_default();
+        tl.mark(format!(
+            "STT ok · {stt_elapsed}ms · {} chars{processed}",
+            transcript.text.chars().count()
+        ));
 
         tracing::info!(
             record_id,
@@ -1803,19 +2030,12 @@ impl Flow {
             language = ?transcript.language,
             duration_secs = ?transcript.duration_seconds,
             stt_ms = stt_elapsed,
-            provider = stt_name,
+            provider = %stt_name,
             "speech-to-text response"
-        );
-        self.usage.record_stt(
-            stt_name,
-            &stt_settings.stt_model,
-            transcript
-                .duration_seconds
-                .unwrap_or_else(|| (duration_ms.max(0) as f64) / 1000.0),
         );
 
         self.history
-            .set_transcript(&record_id, &transcript.text, stt_name)?;
+            .set_transcript(&record_id, &transcript.text, &stt_name)?;
 
         let clippy_settings = self.settings();
         let needs_clippy = match mode {
@@ -1953,23 +2173,14 @@ impl Flow {
                 .then(|| (s.title_provider.clone(), s.title_model.clone()))
         };
         if let Some((title_provider, title_model)) = title_cfg {
-            let history = self.history.clone();
-            let app_for_title = app.clone();
-            let rid = record_id.clone();
-            let text_for_title = final_text.clone();
-            tauri::async_runtime::spawn(async move {
-                match generate_title(&text_for_title, &title_provider, &title_model).await {
-                    Ok(Some(title)) => {
-                        if let Err(e) = history.set_title(&rid, &title) {
-                            tracing::warn!("auto-title: db write failed (non-fatal): {e:#}");
-                        } else {
-                            let _ = app_for_title.emit("wispr:history_changed", ());
-                        }
-                    }
-                    Ok(None) => {} // too short to be worth naming
-                    Err(e) => tracing::warn!("auto-title failed (non-fatal): {e:#}"),
-                }
-            });
+            spawn_title(
+                self.history.clone(),
+                app.clone(),
+                record_id.clone(),
+                final_text.clone(),
+                title_provider,
+                title_model,
+            );
         }
 
         self.report_pipeline_stage(app, session_id, FlowStage::Injecting);
@@ -2285,26 +2496,7 @@ impl Flow {
         let mut tl = Timeline::new();
         let base_settings = self.settings();
 
-        // Groq/OpenAI cap a single request at 25 MB and only WAV can be
-        // auto-chunked; reject an oversized non-WAV up front with a clear
-        // message rather than a cryptic decode error inside the chunker.
-        // Deepgram/ElevenLabs stream the whole file server-side, so they're fine.
-        let effective_stt = stt_provider
-            .clone()
-            .unwrap_or_else(|| base_settings.stt_provider.clone());
         let file_bytes = std::fs::metadata(audio_path).map(|m| m.len()).unwrap_or(0);
-        let is_wav = audio_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("wav"))
-            .unwrap_or(false);
-        let chunkable_provider = effective_stt == "deepgram" || effective_stt == "elevenlabs";
-        if !is_wav && !chunkable_provider && file_bytes > 24 * 1024 * 1024 {
-            return Err(anyhow!(
-                "file is {:.0} MB — too large for this engine to send in one piece. Pick Deepgram for long files, or split the audio.",
-                file_bytes as f64 / (1024.0 * 1024.0)
-            ));
-        }
 
         // STT provider — clone settings and apply the per-batch override so we
         // reuse the exact key-lookup + model-validation logic in build_stt_provider.
@@ -2315,8 +2507,7 @@ impl Flow {
         if let Some(m) = &stt_model {
             stt_settings.stt_model = m.clone();
         }
-        let stt = build_stt_provider(&stt_settings)?;
-        let stt_name = stt.name();
+        let (resolved_provider, resolved_model) = resolve_stt(&stt_settings);
 
         // Diarization is only honoured on providers that actually have a
         // speaker model. The dialog greys the option out for Groq/OpenAI, but
@@ -2324,20 +2515,13 @@ impl Flow {
         // route a diarize request to Whisper, which would return an unlabelled
         // wall of text with no indication anything was dropped.
         let diarize = do_diarize
-            && crate::stt::provider_supports_diarization(stt_name, &stt_settings.stt_model);
+            && crate::stt::provider_supports_diarization(resolved_provider, &resolved_model);
         if do_diarize && !diarize {
             tl.mark(format!(
                 "diarization skipped · {} has no speaker model",
-                pretty_provider(stt_name)
+                pretty_provider(resolved_provider)
             ));
         }
-
-        tl.mark(format!(
-            "upload STT → {} ({}){}",
-            pretty_provider(stt_name),
-            stt_settings.stt_model,
-            if diarize { " · diarized" } else { "" }
-        ));
 
         // Live stage feed for the Upload dialog. Without it the dialog can
         // only say "Working…" for the whole multi-minute pipeline; with it
@@ -2350,60 +2534,110 @@ impl Flow {
         };
         stage(if diarize { "Transcribing + labelling speakers…" } else { "Transcribing…" });
 
-        // Uploaded files can be long (a whole voice memo), so give STT a wider
-        // ceiling than the 120s live-dictation cap: at least 180s, and never
-        // shorter than the provider's own size-scaled request deadline (plus
-        // headroom) so this outer cap doesn't undo that scaling.
-        let upload_cap = upload_stt_deadline(file_bytes);
-        let cap_secs = upload_cap.as_secs();
         let stt_t0 = std::time::Instant::now();
         let stt_opts = crate::stt::SttOptions {
             language: stt_settings.language_hint.clone(),
             diarize,
         };
-        let stt_future = stt.transcribe(audio_path, &stt_opts);
-        let stt_result = tokio::time::timeout(upload_cap, stt_future).await;
-        let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
-        tl.stt_ms = Some(stt_elapsed);
 
-        let transcript = match stt_result {
-            Err(_) => {
-                tl.mark(format!("STT TIMED OUT after {stt_elapsed}ms ({cap_secs}s cap)"));
-                self.persist_timeline(record_id, &tl);
-                return Err(anyhow!(
-                    "Transcription timed out after {cap_secs}s — try a shorter file"
-                ));
-            }
-            Ok(Err(e)) => {
-                tl.mark(format!(
-                    "STT FAILED after {stt_elapsed}ms · {}",
-                    e.to_string().lines().next().unwrap_or("error")
-                ));
-                self.persist_timeline(record_id, &tl);
-                return Err(anyhow::Error::new(e)).with_context(|| {
-                    format!("{} transcription request", pretty_provider(stt_name))
-                });
-            }
-            Ok(Ok(t)) => {
-                let speakers = t
-                    .speakers
-                    .as_ref()
-                    .map(|turns| {
-                        let distinct = turns
-                            .iter()
-                            .map(|x| x.speaker.as_str())
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .len();
-                        format!(" · {distinct} speakers, {} turns", turns.len())
-                    })
-                    .unwrap_or_default();
-                tl.mark(format!(
-                    "STT ok · {stt_elapsed}ms · {} chars{speakers}",
-                    t.text.chars().count()
-                ));
-                t
+        // Speaker labels need the whole file in one request (labels must mean
+        // the same people throughout), so a diarized upload goes to its one
+        // engine. Everything else runs through the fallback chain, which also
+        // splits long files for Whisper.
+        let (transcript, stt_name, stt_model_used) = if diarize {
+            let stt = build_stt_provider(&stt_settings)?;
+            let stt_name = stt.name();
+            tl.mark(format!(
+                "upload STT → {} ({}) · diarized",
+                pretty_provider(stt_name),
+                resolved_model
+            ));
+            // Uploaded files can be long, so give STT a wider ceiling than
+            // live dictation: at least 180s, and never shorter than the
+            // provider's own size-scaled request deadline (plus headroom).
+            let upload_cap = upload_stt_deadline(file_bytes);
+            let cap_secs = upload_cap.as_secs();
+            let stt_result = tokio::time::timeout(upload_cap, stt.transcribe(audio_path, &stt_opts)).await;
+            let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
+            tl.stt_ms = Some(stt_elapsed);
+            let t = match stt_result {
+                Err(_) => {
+                    tl.mark(format!("STT TIMED OUT after {stt_elapsed}ms ({cap_secs}s cap)"));
+                    self.persist_timeline(record_id, &tl);
+                    return Err(anyhow!(
+                        "Transcription timed out after {cap_secs}s — try a shorter file"
+                    ));
+                }
+                Ok(Err(e)) => {
+                    tl.mark(format!(
+                        "STT FAILED after {stt_elapsed}ms · {}",
+                        e.to_string().lines().next().unwrap_or("error")
+                    ));
+                    self.persist_timeline(record_id, &tl);
+                    return Err(anyhow::Error::new(e)).with_context(|| {
+                        format!("{} transcription request", pretty_provider(stt_name))
+                    });
+                }
+                Ok(Ok(t)) => t,
+            };
+            let secs = t.duration_seconds.unwrap_or(0.0);
+            self.usage.record_stt(stt_name, &resolved_model, secs);
+            (t, stt_name.to_string(), resolved_model.clone())
+        } else {
+            let engines = build_stt_chain(&stt_settings)?;
+            tl.mark(format!(
+                "upload STT → {} ({}){}",
+                pretty_provider(&engines[0].provider),
+                engines[0].model,
+                fallback_note(&engines)
+            ));
+            let notify = |e: &ChainEvent| stage(&e.message());
+            let result = self
+                .run_stt_chain(&engines, audio_path, &stt_opts, &mut tl, &notify)
+                .await;
+            let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
+            tl.stt_ms = Some(stt_elapsed);
+            match result {
+                Err(e) => {
+                    tl.mark(format!(
+                        "STT FAILED after {stt_elapsed}ms · {}",
+                        e.lines().next().unwrap_or("error")
+                    ));
+                    self.persist_timeline(record_id, &tl);
+                    return Err(anyhow!("{e}")).with_context(|| {
+                        format!("{} transcription request", pretty_provider(&engines[0].provider))
+                    });
+                }
+                Ok(o) => {
+                    if o.fell_back() {
+                        let _ = app.emit(
+                            "wispr:clippy_message",
+                            format!("Transcribed with {}", o.summary()),
+                        );
+                    }
+                    let provider = o.provider().to_string();
+                    let model = o.model().to_string();
+                    (o.transcript, provider, model)
+                }
             }
         };
+        let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
+        let speakers = transcript
+            .speakers
+            .as_ref()
+            .map(|turns| {
+                let distinct = turns
+                    .iter()
+                    .map(|x| x.speaker.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len();
+                format!(" · {distinct} speakers, {} turns", turns.len())
+            })
+            .unwrap_or_default();
+        tl.mark(format!(
+            "STT ok · {stt_elapsed}ms · {} chars{speakers}",
+            transcript.text.chars().count()
+        ));
 
         // Diarization was asked for and the provider ran, but the audio had no
         // detectable speaker split (one person, or speakers too similar). The
@@ -2424,22 +2658,15 @@ impl Flow {
             .map(|d| (d * 1000.0) as i64)
             .unwrap_or(0);
         self.history.set_duration(record_id, dur_ms, dur_ms)?;
-        self.usage.record_stt(
-            stt_name,
-            &stt_settings.stt_model,
-            transcript
-                .duration_seconds
-                .unwrap_or_else(|| (dur_ms.max(0) as f64) / 1000.0),
-        );
         self.history
-            .set_transcript(record_id, &transcript.text, stt_name)?;
+            .set_transcript(record_id, &transcript.text, &stt_name)?;
         let turns_json = transcript.speakers.as_ref().map(|turns| {
             let mut doc = crate::conversation::TurnsDoc::default();
             doc.apply_speakers(Ok((
                 turns.clone(),
                 crate::conversation::EngineInfo {
-                    provider: stt_name.to_string(),
-                    model: stt_settings.stt_model.clone(),
+                    provider: stt_name.clone(),
+                    model: stt_model_used.clone(),
                 },
             )));
             doc.to_json()
@@ -2610,19 +2837,14 @@ impl Flow {
                 .then(|| (s.title_provider.clone(), s.title_model.clone()))
         };
         if let Some((title_provider, title_model)) = title_cfg {
-            let history = self.history.clone();
-            let app_for_title = app.clone();
-            let rid = record_id.to_string();
-            let text_for_title = transcript.text.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(Some(title)) =
-                    generate_title(&text_for_title, &title_provider, &title_model).await
-                {
-                    if history.set_title(&rid, &title).is_ok() {
-                        let _ = app_for_title.emit("wispr:history_changed", ());
-                    }
-                }
-            });
+            spawn_title(
+                self.history.clone(),
+                app.clone(),
+                record_id.to_string(),
+                transcript.text.clone(),
+                title_provider,
+                title_model,
+            );
         }
 
         self.history.update_status(record_id, Status::Done)?;
@@ -2760,86 +2982,129 @@ impl Flow {
         let mut stt_settings = self.settings();
         if let Some(provider) = stt_provider { stt_settings.stt_provider = provider; }
         if let Some(model) = stt_model { stt_settings.stt_model = model; }
-        let stt = build_stt_provider(&stt_settings)?;
-        let stt_name = stt.name();
+        let (resolved_provider, resolved_model) = resolve_stt(&stt_settings);
         let diarize = diarize
-            && crate::stt::provider_supports_diarization(stt_name, &stt_settings.stt_model);
-        tl.mark(format!(
-            "retry STT request → {} ({})",
-            pretty_provider(stt_name),
-            stt_settings.stt_model
-        ));
+            && crate::stt::provider_supports_diarization(resolved_provider, &resolved_model);
 
         let stt_t0 = std::time::Instant::now();
         let retry_opts = crate::stt::SttOptions {
             language: stt_settings.language_hint.clone(),
             diarize,
         };
-        // Same ceiling as the upload path. This path had NO timeout: a
-        // request that never came back left the Rerun dialog saying
-        // "Working…" forever, with no way to close it.
-        let retry_bytes = std::fs::metadata(&rec.audio_path).map(|m| m.len()).unwrap_or(0);
-        let retry_cap = upload_stt_deadline(retry_bytes);
-        let cap_secs = retry_cap.as_secs();
-        let stt_res = match tokio::time::timeout(
-            retry_cap,
-            stt.transcribe(&rec.audio_path, &retry_opts),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => {
-                let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
-                tl.mark(format!("retry STT TIMED OUT after {stt_elapsed}ms ({cap_secs}s cap)"));
-                self.persist_timeline(record_id, &tl);
-                let _ = self
-                    .history
-                    .set_error(record_id, &format!("transcription timed out after {cap_secs}s"));
-                let _ = app.emit("wispr:state", "idle");
-                let _ = app.emit("wispr:history_changed", ());
-                return Err(anyhow!(
-                    "Transcription timed out after {cap_secs}s — try again, or pick a faster engine"
-                ));
+        // Any early exit below must hand the floater and the quick controls
+        // back to idle, or they stay "busy" until the next dictation.
+        let fail = |msg: &str, tl: &Timeline| {
+            self.persist_timeline(record_id, tl);
+            let _ = self.history.set_error(record_id, msg);
+            let _ = app.emit("wispr:state", "idle");
+            let _ = app.emit("wispr:history_changed", ());
+        };
+
+        let (transcript, stt_name, stt_model_used) = if diarize {
+            let stt = match build_stt_provider(&stt_settings) {
+                Ok(s) => s,
+                Err(e) => {
+                    fail(&e.to_string(), &tl);
+                    return Err(e);
+                }
+            };
+            let stt_name = stt.name();
+            tl.mark(format!(
+                "retry STT request → {} ({}) · diarized",
+                pretty_provider(stt_name),
+                resolved_model
+            ));
+            // Same ceiling as the upload path. This path had NO timeout once: a
+            // request that never came back left the Rerun dialog saying
+            // "Working…" forever, with no way to close it.
+            let retry_bytes = std::fs::metadata(&rec.audio_path).map(|m| m.len()).unwrap_or(0);
+            let retry_cap = upload_stt_deadline(retry_bytes);
+            let cap_secs = retry_cap.as_secs();
+            let stt_res = tokio::time::timeout(retry_cap, stt.transcribe(&rec.audio_path, &retry_opts)).await;
+            let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
+            tl.stt_ms = Some(stt_elapsed);
+            match stt_res {
+                Err(_) => {
+                    tl.mark(format!("retry STT TIMED OUT after {stt_elapsed}ms ({cap_secs}s cap)"));
+                    fail(&format!("transcription timed out after {cap_secs}s"), &tl);
+                    return Err(anyhow!(
+                        "Transcription timed out after {cap_secs}s — try again, or pick a faster engine"
+                    ));
+                }
+                Ok(Err(e)) => {
+                    tl.mark(format!(
+                        "retry STT FAILED after {stt_elapsed}ms · {}",
+                        e.to_string().lines().next().unwrap_or("error")
+                    ));
+                    fail(&e.to_string(), &tl);
+                    return Err(anyhow::Error::new(e)).with_context(|| {
+                        format!("{} transcription retry", pretty_provider(stt_name))
+                    });
+                }
+                Ok(Ok(t)) => {
+                    tl.mark(format!(
+                        "retry STT ok · {stt_elapsed}ms · {} chars",
+                        t.text.chars().count()
+                    ));
+                    self.usage.record_stt(
+                        stt_name,
+                        &resolved_model,
+                        t.duration_seconds
+                            .unwrap_or_else(|| (rec.duration_ms.max(0) as f64) / 1000.0),
+                    );
+                    (t, stt_name.to_string(), resolved_model.clone())
+                }
+            }
+        } else {
+            let engines = match build_stt_chain(&stt_settings) {
+                Ok(e) => e,
+                Err(e) => {
+                    fail(&e.to_string(), &tl);
+                    return Err(e);
+                }
+            };
+            tl.mark(format!(
+                "retry STT request → {} ({}){}",
+                pretty_provider(&engines[0].provider),
+                engines[0].model,
+                fallback_note(&engines)
+            ));
+            let rid = record_id.to_string();
+            let notify = |e: &ChainEvent| {
+                let _ = app.emit(
+                    "wispr:job_stage",
+                    serde_json::json!({ "id": rid, "stage": e.message() }),
+                );
+            };
+            let result = self
+                .run_stt_chain(&engines, &rec.audio_path, &retry_opts, &mut tl, &notify)
+                .await;
+            let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
+            tl.stt_ms = Some(stt_elapsed);
+            match result {
+                Err(e) => {
+                    tl.mark(format!(
+                        "retry STT FAILED after {stt_elapsed}ms · {}",
+                        e.lines().next().unwrap_or("error")
+                    ));
+                    fail(&e, &tl);
+                    return Err(anyhow!("{e}")).with_context(|| {
+                        format!("{} transcription retry", pretty_provider(&engines[0].provider))
+                    });
+                }
+                Ok(o) => {
+                    tl.mark(format!(
+                        "retry STT ok · {stt_elapsed}ms · {} chars",
+                        o.transcript.text.chars().count()
+                    ));
+                    let provider = o.provider().to_string();
+                    let model = o.model().to_string();
+                    (o.transcript, provider, model)
+                }
             }
         };
-        let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
-        tl.stt_ms = Some(stt_elapsed);
-        let transcript = match stt_res {
-            Ok(t) => {
-                tl.mark(format!(
-                    "retry STT ok · {stt_elapsed}ms · {} chars",
-                    t.text.chars().count()
-                ));
-                t
-            }
-            Err(e) => {
-                tl.mark(format!(
-                    "retry STT FAILED after {stt_elapsed}ms · {}",
-                    e.to_string().lines().next().unwrap_or("error")
-                ));
-                self.persist_timeline(record_id, &tl);
-                // Without these the row stays frozen on "Transcribing" and the
-                // floater stays in the transcribing pose after a failed rerun.
-                let _ = self.history.set_error(record_id, &e.to_string());
-                let _ = app.emit("wispr:state", "idle");
-                let _ = app.emit("wispr:history_changed", ());
-                return Err(anyhow::Error::new(e)).with_context(|| {
-                    format!(
-                        "{provider} transcription retry",
-                        provider = pretty_provider(stt_name)
-                    )
-                });
-            }
-        };
-        self.usage.record_stt(
-            stt_name,
-            &stt_settings.stt_model,
-            transcript
-                .duration_seconds
-                .unwrap_or_else(|| (rec.duration_ms.max(0) as f64) / 1000.0),
-        );
         self.history
-            .set_transcript(record_id, &transcript.text, stt_name)?;
+            .set_transcript(record_id, &transcript.text, &stt_name)?;
         // Merge into the existing envelope rather than replacing it, so a
         // conversation's Whisper transcript and pass states survive a rerun.
         let turns_json = transcript.speakers.as_ref().map(|turns| {
@@ -2848,8 +3113,8 @@ impl Flow {
             doc.apply_speakers(Ok((
                 turns.clone(),
                 crate::conversation::EngineInfo {
-                    provider: stt_name.to_string(),
-                    model: stt_settings.stt_model.clone(),
+                    provider: stt_name.clone(),
+                    model: stt_model_used.clone(),
                 },
             )));
             doc.to_json()
@@ -2942,73 +3207,12 @@ impl Flow {
 // done/failed state and error in the v2 `speaker_turns` envelope, so one
 // failing never discards another's result, and each can be retried alone.
 
-/// The Whisper pass always runs on Groq's large-v3 (not turbo): it exists for
-/// wording accuracy, which is the one thing turbo trades away.
+/// The Whisper pass runs on Groq's Large v3, never Turbo: it exists for
+/// wording accuracy, which is the one thing Turbo trades away. Deepgram's
+/// hosted Whisper covers what Groq can't take (`build_accuracy_chain`).
+/// This id is only the fallback label for rows written before engines were
+/// recorded per pass.
 const ACCURACY_PROVIDER: &str = "groq";
-const ACCURACY_MODEL: &str = "whisper-large-v3";
-
-/// Outer cap for a whole-file STT call: at least 180 s, and always 30 s past
-/// the provider's own size-scaled request deadline.
-/// A temporary WAV made from a compressed upload; deleted when dropped.
-struct TempWav(std::path::PathBuf);
-
-impl TempWav {
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for TempWav {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Over this, a non-WAV file can't go to Groq/OpenAI in one request.
-const SINGLE_REQUEST_LIMIT: u64 = 24 * 1024 * 1024;
-
-/// `Ok(None)` when `audio` can be sent as is (a WAV, which the Groq client
-/// splits itself, or a compressed file under the single-request limit).
-/// Otherwise converts it to 16 kHz mono 16-bit WAV with macOS's built-in
-/// `afconvert` (about 2 s for 95 minutes of audio) so it can be split.
-async fn splittable_wav_for(audio: &std::path::Path) -> std::result::Result<Option<TempWav>, String> {
-    let bytes = std::fs::metadata(audio).map(|m| m.len()).unwrap_or(0);
-    let is_wav = audio
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-    if is_wav || bytes <= SINGLE_REQUEST_LIMIT {
-        return Ok(None);
-    }
-    let mb = bytes as f64 / (1024.0 * 1024.0);
-    if !cfg!(target_os = "macos") {
-        return Err(format!(
-            "file is {mb:.0} MB, too large for Whisper in one request. Convert it to WAV first, or use Deepgram for long files."
-        ));
-    }
-    let out = std::env::temp_dir().join(format!("wispr-fox-split-{}.wav", uuid::Uuid::new_v4()));
-    let status = tokio::process::Command::new("/usr/bin/afconvert")
-        .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
-        .arg(audio)
-        .arg(&out)
-        .status()
-        .await
-        .map_err(|e| format!("couldn't convert the {mb:.0} MB file for Whisper: {e}"))?;
-    let temp = TempWav(out);
-    if !status.success() || std::fs::metadata(temp.path()).map(|m| m.len()).unwrap_or(0) == 0 {
-        return Err(format!("couldn't convert the {mb:.0} MB file for Whisper (afconvert failed)"));
-    }
-    tracing::info!(src_mb = mb, "converted long compressed upload to WAV for chunked Whisper");
-    Ok(Some(temp))
-}
-
-/// Deadline for a Whisper request that may be split into ~20 MB parts sent
-/// one after another: the usual per-request budget for each part.
-fn chunked_stt_deadline(bytes: u64) -> std::time::Duration {
-    let part = crate::stt::chunk::TARGET_CHUNK_BYTES;
-    let parts = bytes.div_ceil(part).max(1) as u32;
-    upload_stt_deadline(bytes.min(part)) * parts
-}
 
 fn upload_stt_deadline(bytes: u64) -> std::time::Duration {
     (crate::stt::scaled_request_timeout(bytes) + std::time::Duration::from_secs(30))
@@ -3104,9 +3308,16 @@ impl Flow {
         // providers, so run them side by side.
         let t0 = std::time::Instant::now();
         let speakers_fut = self.run_speakers_pass(&dest, &speakers_provider, &speakers_model);
+        let rid_for_events = record_id.clone();
+        let whisper_event = |e: &ChainEvent| {
+            let _ = app.emit(
+                "wispr:job_stage",
+                serde_json::json!({ "id": rid_for_events, "stage": format!("Whisper: {}", e.message()) }),
+            );
+        };
         let accuracy_fut = async {
             if req.accuracy {
-                Some(self.run_accuracy_pass(&dest).await)
+                Some(self.run_accuracy_pass(&dest, &whisper_event).await)
             } else {
                 None
             }
@@ -3128,7 +3339,10 @@ impl Flow {
         }
         if let Some(acc) = accuracy {
             match acc {
-                Ok((a, d)) => {
+                Ok((a, d, log)) => {
+                    for line in log {
+                        tl.mark(format!("whisper · {line}"));
+                    }
                     tl.mark(format!("whisper ok · {} chars", a.text.chars().count()));
                     duration = duration.or(d);
                     doc.apply_accuracy(Ok(a));
@@ -3247,7 +3461,17 @@ impl Flow {
                 self.write_conversation_transcript(record_id, &doc)?;
             }
             Pass::Accuracy => {
-                let r = self.run_accuracy_pass(&rec.audio_path).await.map(|(a, _)| a);
+                let rid = record_id.to_string();
+                let on_event = |e: &ChainEvent| {
+                    let _ = app.emit(
+                        "wispr:job_stage",
+                        serde_json::json!({ "id": rid, "stage": format!("Whisper: {}", e.message()) }),
+                    );
+                };
+                let r = self
+                    .run_accuracy_pass(&rec.audio_path, &on_event)
+                    .await
+                    .map(|(a, _, _)| a);
                 doc.apply_accuracy(r);
                 if doc.turns.is_empty() {
                     self.write_conversation_transcript(record_id, &doc)?;
@@ -3292,12 +3516,44 @@ impl Flow {
             let provider = doc.engine.as_ref().map(|e| e.provider.as_str()).unwrap_or("deepgram");
             self.history.set_transcript(record_id, &text, provider)?;
         } else if let Some(text) = doc.accuracy_text() {
-            self.history.set_transcript(record_id, text, ACCURACY_PROVIDER)?;
+            let provider = doc
+                .accuracy
+                .as_ref()
+                .map(|a| a.provider.as_str())
+                .filter(|p| !p.is_empty())
+                .unwrap_or(ACCURACY_PROVIDER);
+            self.history.set_transcript(record_id, text, provider)?;
         }
         Ok(())
     }
 
+    /// Speaker labels from the chosen engine. When that engine fails and it
+    /// isn't Deepgram (Gemini past its 15-minute speaker limit, ElevenLabs out
+    /// of free hours, a bad key), Deepgram Nova-3 takes the file instead, so
+    /// the conversation still gets speakers.
     async fn run_speakers_pass(
+        &self,
+        audio: &std::path::Path,
+        provider: &str,
+        model: &str,
+    ) -> std::result::Result<SpeakersOut, String> {
+        match self.try_speakers(audio, provider, model).await {
+            Ok(out) => Ok(out),
+            Err(first) => {
+                let settings = self.settings();
+                let has_deepgram = secrets::get(SecretKey::DeepgramStt).ok().flatten().is_some();
+                if provider == "deepgram" || !settings.stt_fallback || !has_deepgram {
+                    return Err(first);
+                }
+                tracing::warn!(%first, "speaker engine failed; trying Deepgram Nova-3");
+                self.try_speakers(audio, "deepgram", crate::stt::deepgram::DEFAULT_MODEL)
+                    .await
+                    .map_err(|second| format!("{first} · then Deepgram Nova-3: {second}"))
+            }
+        }
+    }
+
+    async fn try_speakers(
         &self,
         audio: &std::path::Path,
         provider: &str,
@@ -3308,7 +3564,7 @@ impl Flow {
         s.stt_model = model.to_string();
         if !crate::stt::provider_supports_diarization(provider, model) {
             return Err(format!(
-                "{} {model} can't label speakers — pick Deepgram, ElevenLabs or OpenAI Diarize",
+                "{} {model} can't label speakers — pick Deepgram, ElevenLabs, Gemini or OpenAI Diarize",
                 pretty_provider(provider)
             ));
         }
@@ -3342,42 +3598,103 @@ impl Flow {
         })
     }
 
+    /// Plain transcription through `engines`, with automatic fallback.
+    ///
+    /// Long audio is cut into request-sized parts when the first engine has a
+    /// per-request limit (Groq, OpenAI). Usage is recorded per part, against
+    /// the engine that did it. Every part and every engine change is logged
+    /// on `tl`, and `notify` sees each event as it happens (the floater and
+    /// the upload dialog show them).
+    async fn run_stt_chain(
+        &self,
+        engines: &[Engine],
+        audio: &std::path::Path,
+        opts: &crate::stt::SttOptions,
+        tl: &mut Timeline,
+        notify: &(dyn Fn(&ChainEvent) + Send + Sync),
+    ) -> std::result::Result<ChainOutcome, String> {
+        let limited = matches!(engines[0].provider.as_str(), "groq" | "openai");
+        let prepared = if limited {
+            stt_chain::prepare_parts(audio, crate::stt::chunk::TARGET_CHUNK_BYTES).await?
+        } else {
+            stt_chain::Prepared::whole(audio)
+        };
+        let parts = prepared.parts.clone();
+        if parts.len() > 1 {
+            tl.mark(format!("audio split into {} parts of up to ~10 min", parts.len()));
+        }
+        let t_start = tl.start;
+        let log: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+        let on_event = |e: &ChainEvent| {
+            log.lock().push((t_start.elapsed().as_millis() as u64, e.message()));
+            notify(e);
+        };
+        let total = chain_total_timeout(&parts, engines.len());
+        let result = tokio::time::timeout(
+            total,
+            stt_chain::transcribe_parts(engines, &parts, opts, &chain_attempt_timeout, &on_event),
+        )
+        .await;
+        for (ms, msg) in log.into_inner() {
+            tl.mark_at(ms, msg);
+        }
+        drop(prepared);
+        let outcome = match result {
+            Err(_) => return Err(format!("transcription timed out after {}s", total.as_secs())),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(o)) => o,
+        };
+        for p in &outcome.parts {
+            self.usage.record_stt(&p.provider, &p.model, p.seconds);
+        }
+        tl.mark(format!(
+            "engine · {}{}",
+            outcome.summary(),
+            if outcome.fell_back() { " (fallback)" } else { "" }
+        ));
+        Ok(outcome)
+    }
+
+    /// A conversation's Whisper transcript: Groq Whisper Large v3, and
+    /// Deepgram's hosted Whisper for whatever Groq can't take (its hourly
+    /// limit, or a key problem). Never Turbo.
     async fn run_accuracy_pass(
         &self,
         audio: &std::path::Path,
-    ) -> std::result::Result<(crate::conversation::Accuracy, Option<f64>), String> {
-        let key = secrets::get(SecretKey::GroqStt)
-            .map_err(pass_error)?
-            .ok_or_else(|| "no Groq key — add one in Settings → Providers".to_string())?;
-        // Groq takes 25 MB per request and only WAV can be split locally, so
-        // a long compressed file (a 95-minute phone .m4a is ~65 MB) is first
-        // converted to a 16 kHz mono WAV, which the Groq client then splits.
-        let converted = splittable_wav_for(audio).await?;
-        let send_path = converted.as_ref().map(|c| c.path()).unwrap_or(audio);
-        let bytes = std::fs::metadata(send_path).map(|m| m.len()).unwrap_or(0);
-        let stt = GroqStt::with_model(key, ACCURACY_MODEL.to_string());
+        on_event: &(dyn Fn(&ChainEvent) + Send + Sync),
+    ) -> std::result::Result<(crate::conversation::Accuracy, Option<f64>, Vec<String>), String> {
+        let settings = self.settings();
+        let engines = build_accuracy_chain(&settings)?;
         let opts = crate::stt::SttOptions {
-            language: self.settings().language_hint.clone(),
+            language: settings.language_hint.clone(),
             diarize: false,
         };
-        let deadline = chunked_stt_deadline(bytes);
-        let t = tokio::time::timeout(deadline, stt.transcribe(send_path, &opts))
-            .await
-            .map_err(|_| format!("Groq Whisper timed out after {}s", deadline.as_secs()))?
-            .map_err(|e| format!("Groq: {}", pass_error(e)))?;
-        drop(converted);
-        if t.text.trim().is_empty() {
-            return Err("Groq Whisper returned an empty transcript".to_string());
+        let mut tl = Timeline::new();
+        let outcome = self.run_stt_chain(&engines, audio, &opts, &mut tl, on_event).await?;
+        let log: Vec<String> = tl
+            .events
+            .iter()
+            .filter_map(|e| e.get("msg").and_then(|m| m.as_str()).map(str::to_string))
+            .collect();
+        let text = outcome.transcript.text.trim().to_string();
+        if text.is_empty() {
+            return Err("Whisper returned an empty transcript".to_string());
         }
-        self.usage
-            .record_stt(ACCURACY_PROVIDER, ACCURACY_MODEL, t.duration_seconds.unwrap_or(0.0));
+        let single = outcome.parts.windows(2).all(|w| w[0].label == w[1].label);
+        let (provider, model) = if single {
+            (outcome.provider().to_string(), outcome.model().to_string())
+        } else {
+            // Mixed engines: keep the first provider id and spell out which
+            // engine did which part in the model field the card shows.
+            (
+                outcome.parts.first().map(|p| p.provider.clone()).unwrap_or_default(),
+                outcome.summary(),
+            )
+        };
         Ok((
-            crate::conversation::Accuracy {
-                text: t.text.trim().to_string(),
-                provider: ACCURACY_PROVIDER.to_string(),
-                model: ACCURACY_MODEL.to_string(),
-            },
-            t.duration_seconds,
+            crate::conversation::Accuracy { text, provider, model },
+            outcome.transcript.duration_seconds,
+            log,
         ))
     }
 
@@ -3439,16 +3756,14 @@ impl Flow {
         let Some((title_provider, title_model)) = title_cfg else {
             return;
         };
-        let history = self.history.clone();
-        let app = app.clone();
-        let rid = record_id.to_string();
-        tauri::async_runtime::spawn(async move {
-            if let Ok(Some(title)) = generate_title(&text, &title_provider, &title_model).await {
-                if history.set_title(&rid, &title).is_ok() {
-                    let _ = app.emit("wispr:history_changed", ());
-                }
-            }
-        });
+        spawn_title(
+            self.history.clone(),
+            app.clone(),
+            record_id.to_string(),
+            text,
+            title_provider,
+            title_model,
+        );
     }
 }
 
@@ -3464,10 +3779,11 @@ fn resolve_speakers_engine(provider: Option<&str>, model: Option<&str>) -> (Stri
                 .into(),
         ),
         "openai" => ("openai".into(), "gpt-4o-transcribe-diarize".into()),
+        "gemini" => ("gemini".into(), crate::stt::gemini::DEFAULT_MODEL.into()),
         _ => (
             "deepgram".into(),
             model
-                .filter(|m| m.starts_with("nova-"))
+                .filter(|m| crate::stt::deepgram::is_supported_model(m))
                 .unwrap_or(crate::stt::deepgram::DEFAULT_MODEL)
                 .into(),
         ),

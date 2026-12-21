@@ -115,6 +115,13 @@
       return [];
     }
   });
+  // Which engine finished the transcript when the first choice failed, e.g.
+  // "Groq Whisper Large v3 Turbo" — shown as a quiet chip on the card.
+  let fallbackEngine = $derived.by<string | null>(() => {
+    const ev = timeline.find((e) => typeof e.msg === "string" && e.msg.startsWith("engine · ") && e.msg.endsWith("(fallback)"));
+    if (!ev) return null;
+    return ev.msg.slice("engine · ".length, -" (fallback)".length).trim();
+  });
   let hasTiming = $derived(
     rec.stt_ms != null || rec.cleanup_ms != null || rec.total_ms != null || timeline.length > 0,
   );
@@ -431,6 +438,7 @@
   class:expanded
   class:error-row={isError}
   class:meeting-row={rec.is_meeting}
+  data-rec-id={rec.id}
 >
   <!-- The whole header is the expand control, replacing the old dedicated caret
        button (two ways to open one row was the nested-interactive ambiguity the
@@ -465,6 +473,9 @@
            every row carries no information; a badge on the exceptions does. -->
       {#if kindChip}
         <span class="kind-chip" class:kind-failed={isError}>{kindChip}</span>
+      {/if}
+      {#if fallbackEngine && !isError}
+        <span class="kind-chip fallback-chip" title={`The first engine failed, so this was transcribed by ${fallbackEngine}`}>via {fallbackEngine.replace(/^Groq /, "")}</span>
       {/if}
 
       <span class="meta-spacer"></span>
@@ -994,6 +1005,23 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .kind-chip.fallback-chip {
+    max-width: 260px;
+    font-weight: 500;
+    font-style: italic;
+  }
+
+  .row:global(.just-done) {
+    animation: row-just-done 0.85s ease-in-out 3;
+  }
+  @keyframes row-just-done {
+    0%, 100% { box-shadow: 0 0 0 0 transparent; }
+    50% { box-shadow: 0 0 0 3px var(--accent); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .row:global(.just-done) { animation: none; outline: 2px solid var(--accent); }
   }
 
   .kind-chip.kind-failed {

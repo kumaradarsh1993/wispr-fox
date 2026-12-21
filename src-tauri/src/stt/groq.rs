@@ -1,6 +1,10 @@
 //! Groq Whisper REST client. Multipart POST → /openai/v1/audio/transcriptions.
 //!
-//! Free tier (May 2026): 2,000 req/day, 7,200 audio-seconds/hour, 25 MB/file.
+//! Free tier (Groq rate-limits page, 21 Dec 2026), kept separately for each
+//! Whisper model: 1,800 audio seconds an hour, 7,200 a day, 10 requests a
+//! minute, 100 a day, 25 MB a file. A single request longer than the hour's
+//! budget is refused with a 413, so long audio is cut into ~10-minute parts
+//! and, when a budget runs out, `stt::chain` hands over to the next engine.
 //! No `language` param by default → auto-detect (we mix Hindi sometimes).
 
 use std::path::Path;
@@ -14,7 +18,8 @@ use tokio::fs;
 use super::{chunk, SttError, SttOptions, SttProvider, Transcript};
 
 const ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
-const DEFAULT_MODEL: &str = "whisper-large-v3-turbo";
+#[allow(dead_code)]
+const DEFAULT_MODEL: &str = "whisper-large-v3";
 /// Groq's documented per-request file ceiling. We don't actually use this
 /// as a rejection threshold any more — instead, `TARGET_CHUNK_BYTES` (in
 /// `stt::chunk`) tells us when to split. Kept here for documentation and
@@ -68,6 +73,7 @@ pub struct GroqStt {
 }
 
 impl GroqStt {
+    #[allow(dead_code)]
     pub fn new(api_key: String) -> Self {
         Self::with_model(api_key, DEFAULT_MODEL.into())
     }

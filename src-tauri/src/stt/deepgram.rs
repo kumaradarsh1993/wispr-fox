@@ -10,7 +10,46 @@ use tokio::fs;
 use super::{SttError, SttOptions, SttProvider, Transcript};
 
 const ENDPOINT: &str = "https://api.deepgram.com/v1/listen";
+/// Deepgram's best pre-recorded model (Dec 2026). Flux is newer but is a
+/// streaming model for voice agents, not for files.
 pub const DEFAULT_MODEL: &str = "nova-3";
+/// Deepgram's hosted Whisper. Deepgram's "whisper-large" is Whisper Large
+/// **v2**, not v3 (their docs: "whisper-large (defaults to large-v2)"); Groq
+/// is the place for v3. Deepgram adds speaker labels and word timings on top.
+pub const WHISPER_MODEL: &str = "whisper-large";
+
+/// Models this client knows how to call.
+pub fn is_supported_model(model: &str) -> bool {
+    model.starts_with("nova-") || model.starts_with("whisper")
+}
+
+/// Query parameters for one request, apart from the key and the body.
+///
+/// Every Deepgram model assumes English unless told otherwise, which is why
+/// Nova-3 used to miss Hindi words in mixed speech. With no language hint we
+/// now ask for what Whisper does by default: Nova-3 gets `language=multi`
+/// (its code-switching mode) and Whisper gets `detect_language=true`.
+/// Speaker labels: Nova uses the current diarizer via `diarize_model=latest`;
+/// Whisper takes the classic `diarize=true`, the form its docs list.
+pub fn query_params(model: &str, language: Option<&str>, diarize: bool) -> Vec<(&'static str, String)> {
+    let whisper = model.starts_with("whisper");
+    let mut q: Vec<(&'static str, String)> =
+        vec![("model", model.to_string()), ("smart_format", "true".to_string())];
+    match language {
+        Some(lang) => q.push(("language", lang.to_string())),
+        None if whisper => q.push(("detect_language", "true".to_string())),
+        None if model.starts_with("nova-3") => q.push(("language", "multi".to_string())),
+        None => {}
+    }
+    if diarize {
+        if whisper {
+            q.push(("diarize", "true".to_string()));
+        } else {
+            q.push(("diarize_model", "latest".to_string()));
+        }
+    }
+    q
+}
 const TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -115,27 +154,19 @@ impl SttProvider for DeepgramStt {
         // Per-request deadline scaled to the file; overrides the client's
         // 90 s fallback, which a long meeting upload would blow through.
         let deadline = super::scaled_request_timeout(bytes.len() as u64);
-        let mut req = self
+        // `diarize_model` both enables diarization and pins the version in one
+        // parameter; `latest` keeps Nova on Deepgram's current speaker model.
+        // Pre-recorded diarization is included in the base rate (Deepgram
+        // pricing, Dec 2026); only streaming charges extra for it.
+        let params = query_params(&self.model, opts.language(), opts.diarize);
+        let req = self
             .client
             .post(ENDPOINT)
             .timeout(deadline)
-            .query(&[("model", self.model.as_str()), ("smart_format", "true")])
+            .query(&params)
             .header("Authorization", format!("Token {}", self.api_key))
             .header("Content-Type", super::mime_for_audio(wav_path))
             .body(bytes);
-
-        if let Some(lang) = opts.language() {
-            req = req.query(&[("language", lang)]);
-        }
-
-        if opts.diarize {
-            // `diarize_model` both enables diarization and pins the version in
-            // one parameter; the older `diarize=true` still works but routes to
-            // v1. `latest` keeps us on Deepgram's current speaker model.
-            // Billing note: diarization is a per-minute surcharge on top of the
-            // base model rate, not a free flag.
-            req = req.query(&[("diarize_model", "latest")]);
-        }
 
         let resp = req
             .send()
@@ -187,5 +218,45 @@ impl SttProvider for DeepgramStt {
         }
 
         Ok(Transcript::plain(alt.transcript, language, duration_seconds))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn has(q: &[(&'static str, String)], k: &str, v: &str) -> bool {
+        q.iter().any(|(a, b)| *a == k && b == v)
+    }
+
+    #[test]
+    fn nova3_without_a_hint_uses_multilingual_mode() {
+        let q = query_params("nova-3", None, false);
+        assert!(has(&q, "language", "multi"));
+        assert!(!q.iter().any(|(k, _)| *k == "diarize_model"));
+    }
+
+    #[test]
+    fn a_language_hint_wins() {
+        let q = query_params("nova-3", Some("en"), true);
+        assert!(has(&q, "language", "en"));
+        assert!(!has(&q, "language", "multi"));
+        assert!(has(&q, "diarize_model", "latest"));
+    }
+
+    #[test]
+    fn whisper_detects_language_and_uses_classic_diarize() {
+        let q = query_params("whisper-large", None, true);
+        assert!(has(&q, "model", "whisper-large"));
+        assert!(has(&q, "detect_language", "true"));
+        assert!(has(&q, "diarize", "true"));
+        assert!(!q.iter().any(|(k, _)| *k == "language" || *k == "diarize_model"));
+    }
+
+    #[test]
+    fn supported_models() {
+        assert!(is_supported_model("nova-3"));
+        assert!(is_supported_model("whisper-large"));
+        assert!(!is_supported_model("scribe_v2"));
     }
 }

@@ -37,7 +37,9 @@ pub struct SpeakerTurn {
 /// out the checkbox with a reason rather than accepting it and silently
 /// returning an unlabelled wall of text.
 pub fn provider_supports_diarization(provider: &str, model: &str) -> bool {
-    matches!(provider, "deepgram" | "elevenlabs")
+    // Deepgram labels speakers on every model, its hosted Whisper included;
+    // Gemini Transcribe does it on recordings up to 15 minutes.
+    matches!(provider, "deepgram" | "elevenlabs" | "gemini")
         || (provider == "openai" && model == "gpt-4o-transcribe-diarize")
 }
 
@@ -173,6 +175,8 @@ mod tests {
     fn only_deepgram_and_elevenlabs_diarize() {
         assert!(provider_supports_diarization("deepgram", "nova-3"));
         assert!(provider_supports_diarization("elevenlabs", "scribe_v2"));
+        assert!(provider_supports_diarization("deepgram", "whisper-large"));
+        assert!(provider_supports_diarization("gemini", "gemini-transcribe-1"));
         assert!(provider_supports_diarization("openai", "gpt-4o-transcribe-diarize"));
         assert!(!provider_supports_diarization("groq", "whisper-large-v3"));
         assert!(!provider_supports_diarization("openai", "gpt-transcribe"));

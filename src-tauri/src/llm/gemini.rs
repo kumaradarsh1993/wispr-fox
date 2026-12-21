@@ -46,7 +46,10 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 // thinking, leave room for a long draft plus whatever the model thinks first.
 const MAX_OUTPUT_TOKENS: u32 = 8192;
 
-pub const DEFAULT_MODEL: &str = "gemini-3.8-flash";
+/// Gemini Helium: Google's newest free-tier model (Gemini 4 family, Dec
+/// 2026), built for fast high-volume work and the only Gemini 4 model with a
+/// `minimal` thinking level. Neon and Carbon have no free tier.
+pub const DEFAULT_MODEL: &str = "gemini-helium";
 
 /// Model ids that Google deprecated since this codebase last shipped.
 /// When the user's saved settings hold one of these, fall through to
@@ -62,6 +65,10 @@ pub const DEPRECATED_MODELS: &[&str] = &[
     "gemini-3-flash", // stale/speculative UI id; use preview/default instead
     "gemini-3-pro",   // speculative id that never shipped
     "gemini-3.1-pro", // stale shorthand; current preview id has "-preview"
+    // Retired from AI Studio by Dec 2026; the API silently reroutes them.
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-4-argon", // routes to Carbon (paid only) since 15 Dec 2026
 ];
 
 /// The smallest thinking allowance each model family accepts.
@@ -80,7 +87,19 @@ pub const DEPRECATED_MODELS: &[&str] = &[
 /// (just slower). `complete` also retries without this block if the API
 /// rejects it, so a future model rename degrades to "slow" and never "broken".
 fn minimal_thinking_for(model: &str) -> Option<ThinkingConfig> {
-    if model.starts_with("gemini-3") {
+    if model == "gemini-helium" {
+        // Helium added `minimal` alongside low/medium/high/xhigh.
+        Some(ThinkingConfig {
+            thinking_level: Some("MINIMAL"),
+            thinking_budget: None,
+        })
+    } else if model.starts_with("gemini-4") {
+        // Hydrogen, Neon, Carbon: `low` is their smallest level.
+        Some(ThinkingConfig {
+            thinking_level: Some("LOW"),
+            thinking_budget: None,
+        })
+    } else if model.starts_with("gemini-3") {
         // Pro reasons no matter what; asking for MINIMAL there is rejected.
         let level = if model.contains("-pro") { "LOW" } else { "MINIMAL" };
         Some(ThinkingConfig {

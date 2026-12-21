@@ -11,7 +11,9 @@ use tokio::fs;
 use super::{SttError, SttOptions, SttProvider, Transcript};
 
 const ENDPOINT: &str = "https://api.elevenlabs.io/v1/speech-to-text";
-pub const DEFAULT_MODEL: &str = "scribe_v2";
+/// Scribe v3 (Nov 2026): same API and price as v2 ($0.20/h), 27% fewer
+/// word errors on FLEURS per ElevenLabs. `scribe_v2` stays selectable.
+pub const DEFAULT_MODEL: &str = "scribe_v3";
 const TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 

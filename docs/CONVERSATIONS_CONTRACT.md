@@ -25,8 +25,13 @@ A row is a conversation when `is_meeting = true`. That is the only test.
    `gpt-4o-transcribe-diarize`. Result: speaker turns with start/end seconds,
    and `transcript` = the turns rendered as `Speaker N: text` blocks.
 2. **Accuracy pass** (optional, default ON when a Groq key exists): Whisper
-   (`whisper-large-v3` on Groq, split if needed, which is fine because it has
-   no speakers) on the same audio. Stored as the second transcript.
+   (`whisper-large-v3` on Groq, split into ~10-minute parts, which is fine
+   because it has no speakers) on the same audio. Stored as the second
+   transcript. Since desktop v3.8.0, parts Groq refuses (its free tier allows
+   1,800 audio seconds an hour per model) go to Deepgram's hosted Whisper
+   (`whisper-large`, which is Whisper Large v2). Never Turbo. When parts came
+   from different engines, `accuracy.provider` is the first engine and
+   `accuracy.model` spells out which engine did which parts.
 3. **Notes pass** (optional, default ON when an LLM key exists): meeting notes
    from the speakers transcript, with the accuracy transcript given as
    reference when it exists. Stored in `meeting_notes_text`.

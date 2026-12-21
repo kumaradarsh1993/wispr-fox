@@ -213,6 +213,22 @@ pub struct AppSettings {
     /// `"conversation"`. Preselected the next time the dialog opens.
     #[serde(default = "default_upload_kind")]
     pub upload_kind: String,
+
+    /// When the chosen engine fails (a Groq rate limit, a bad key, a server
+    /// error), try the next engine instead of failing the note. Order with
+    /// Groq chosen: the picked Groq Whisper model, the other Groq Whisper
+    /// model, then Deepgram. Conversations never fall back to Turbo.
+    #[serde(default = "default_true")]
+    pub stt_fallback: bool,
+
+    /// Deepgram model used as the last fallback: `"whisper-large"` (Deepgram's
+    /// hosted Whisper, closest to Groq's wording) or `"nova-3"` (faster).
+    #[serde(default = "default_stt_fallback_model")]
+    pub stt_fallback_model: String,
+}
+
+fn default_stt_fallback_model() -> String {
+    crate::stt::deepgram::WHISPER_MODEL.to_string()
 }
 
 fn default_upload_kind() -> String {
@@ -264,8 +280,10 @@ impl Default for AppSettings {
             title_provider: default_title_provider(),
             title_model: default_title_model(),
             // Simplified globals.
+            // Large v3 for the wording; Turbo is the first fallback when Large
+            // v3's free-tier hour runs out (each model has its own budget).
             stt_provider: "groq".to_string(),
-            stt_model: "whisper-large-v3-turbo".to_string(),
+            stt_model: "whisper-large-v3".to_string(),
             llm_provider: "groq".to_string(),
             llm_model: crate::llm::groq::DEFAULT_LIGHT_MODEL.to_string(),
             draft_llm_provider: default_draft_llm_provider(),
@@ -301,6 +319,8 @@ impl Default for AppSettings {
             adapt_to_app: default_adapt_to_app(),
             device_name: default_device_name(),
             upload_kind: default_upload_kind(),
+            stt_fallback: true,
+            stt_fallback_model: default_stt_fallback_model(),
         }
     }
 }

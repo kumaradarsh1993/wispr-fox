@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { history } from "$lib/history-store.svelte";
   import { api, describeReconcile, type Recording } from "$lib/api";
@@ -12,6 +12,7 @@
   import { fleet } from "$lib/fleet-store.svelte";
   import { prettyHotkey } from "$lib/hotkey-display";
   import { showMessage } from "$lib/dialogs";
+  import { focusRequest, flashRow } from "$lib/focus-request.svelte";
 
   type FilterId = "all" | "light" | "drafting" | "upload" | "error";
   let filter = $state<FilterId>("all");
@@ -115,6 +116,21 @@
       .then((u) => (unlisten = u))
       .catch(() => {});
     return () => unlisten?.();
+  });
+
+  // An upload just finished: show all notes, then scroll to and flash it.
+  $effect(() => {
+    const pending = focusRequest.req;
+    if (!pending || pending.page !== "history") return;
+    const req = focusRequest.take("history");
+    if (!req) return;
+    filter = "all";
+    search = "";
+    void (async () => {
+      await history.refresh();
+      await tick();
+      setTimeout(() => req.ids.forEach((id) => flashRow(id)), 150);
+    })();
   });
 
   // Home's own rows: everything except conversations.

@@ -14,6 +14,7 @@
   import { settings } from "$lib/settings-store.svelte";
   import {
     api,
+    type FlowSnapshot,
     type InputDeviceInfo,
   } from "$lib/api";
   import { account } from "$lib/account-store.svelte";
@@ -239,9 +240,17 @@
     listen<string>("wispr:navigate", (e) => {
       goto(e.payload);
     }).then((u) => (unlisten = u));
-    listen<string>("wispr:state", (e) => {
-      flowBusy = e.payload !== "idle";
-    }).then((u) => (unlistenFlow = u));
+    // Busy = a live dictation is in progress, read from the revisioned flow
+    // snapshot. The legacy "wispr:state" string is also sent by History
+    // reruns, and an early exit there once left the Polish switch and the mic
+    // picker greyed out until the next dictation.
+    const applySnapshot = (s: FlowSnapshot) => {
+      flowBusy = !["idle", "succeeded", "failed"].includes(String(s.phase));
+    };
+    listen<FlowSnapshot>("wispr:flow_snapshot", (e) => applySnapshot(e.payload)).then((u) => {
+      unlistenFlow = u;
+      void api.getFlowSnapshot().then(applySnapshot).catch(() => {});
+    });
     return () => {
       unlisten?.();
       unlistenFlow?.();

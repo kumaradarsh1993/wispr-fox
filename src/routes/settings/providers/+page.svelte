@@ -200,6 +200,35 @@
       />
       <p class="hint">Use ISO codes like <code>en</code> or <code>hi</code>. Leave blank for code-switching.</p>
     </div>
+
+    <label class="check-row">
+      <input
+        type="checkbox"
+        checked={settings.s.stt_fallback}
+        onchange={(e) => settings.set("stt_fallback", (e.currentTarget as HTMLInputElement).checked)}
+      />
+      <span>When an engine fails, try the next one instead of failing the note</span>
+    </label>
+    {#if settings.s.stt_fallback}
+      <p class="hint">
+        Order with Groq: {settings.s.stt_model === "whisper-large-v3-turbo" ? "Whisper Turbo → Whisper Large v3" : "Whisper Large v3 → Whisper Turbo"} → Deepgram.
+        Groq's free tier allows 30 minutes of audio an hour per Whisper model, so the second Groq model usually takes over first.
+        Conversations use Large v3, then Deepgram's Whisper, never Turbo. The floater says when an engine hands over.
+      </p>
+      <div class="field-block field-half">
+        <label for="stt-fallback-model">Last fallback (Deepgram)</label>
+        <select
+          id="stt-fallback-model"
+          value={settings.s.stt_fallback_model}
+          disabled={!sttReady(secretCheck, "deepgram")}
+          onchange={(e) => settings.set("stt_fallback_model", (e.currentTarget as HTMLSelectElement).value)}
+        >
+          <option value="whisper-large">Whisper Large (v2), closest to Groq's wording</option>
+          <option value="nova-3">Nova-3, fastest</option>
+        </select>
+        {#if !sttReady(secretCheck, "deepgram")}<p class="hint">Add a Deepgram key to use it.</p>{/if}
+      </div>
+    {/if}
   </div>
 
   <div class="settings-card model-choice-card">
