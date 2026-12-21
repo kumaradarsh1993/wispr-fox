@@ -116,11 +116,21 @@ pub fn install(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// Tell the page it was just opened from hidden, so it can play its opening
+/// again. Purely cosmetic: nothing depends on the event arriving.
+fn announce_opened(w: &tauri::WebviewWindow, was_hidden: bool) {
+    if was_hidden {
+        let _ = w.emit("wispr:window_opened", ());
+    }
+}
+
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        let was_hidden = !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        announce_opened(&w, was_hidden);
         // macOS: show() + set_focus() alone leave the window ordered behind the
         // frontmost app — `is_visible()` reports true while the user sees
         // nothing happen. Clicking the tray icon does not activate the app the
@@ -157,6 +167,7 @@ pub fn toggle_main(app: &AppHandle) {
             let _ = w.show();
             let _ = w.unminimize();
             let _ = w.set_focus();
+            announce_opened(&w, !visible || minimized);
             // Same activation requirement as show_main — this is the path the
             // tray left-click and the show/hide hotkey both take.
             #[cfg(target_os = "macos")]

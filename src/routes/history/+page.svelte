@@ -136,6 +136,7 @@
   // Home's own rows: everything except conversations.
   let homeList = $derived(history.list.filter((r) => !r.is_meeting));
 
+
   let filtered = $derived.by(() => {
     let list = homeList;
     if (filter !== "all") {
@@ -160,6 +161,11 @@
     }
     return list;
   });
+
+  // Each of the first cards gets a turn in the opening scene, after the
+  // header. Cards further down are below the fold and are simply there.
+  const ENTER_ROWS = 12;
+  let enterTurn = $derived(new Map(filtered.slice(0, ENTER_ROWS).map((r, i) => [r.id, i + 3] as const)));
 
   // Group filtered list by date bucket for visual dividers in the timeline.
   type Group = { label: string; items: Recording[] };
@@ -206,8 +212,9 @@
 <svelte:window onkeydown={onGlobalKey} />
 
 <section class="history">
+  <div class="wf-sky wf-fade" style="--wf-dur:900ms" aria-hidden="true"></div>
   <header class="history-head">
-    <div class="head-row">
+    <div class="head-row wf-rise">
       <h1 class="page-title">Home</h1>
 
       <div class="search-row">
@@ -253,7 +260,7 @@
     </div>
 
 
-    <div class="filter-pills" role="tablist" aria-label="Filter notes">
+    <div class="filter-pills wf-rise" style="--i:1" role="tablist" aria-label="Filter notes">
       {#each FILTERS as f (f.id)}
         <button class="pill" class:active={filter === f.id} class:error-pill={f.id === "error"} role="tab" aria-selected={filter === f.id} onclick={() => (filter = f.id)}>
           {f.label}{#if filter === f.id && search}<span class="pill-count">{filtered.length}</span>{/if}
@@ -291,7 +298,7 @@
           <span class="date-count">{group.items.length}</span>
         </div>
         {#each group.items as rec (rec.id)}
-          <HistoryRow {rec} />
+          <HistoryRow {rec} enter={enterTurn.get(rec.id) ?? null} />
         {/each}
       {/each}
     </div>
@@ -318,7 +325,7 @@
        (z-index 0 vs the content's 1) so the last cards float over the
        hills as you reach the end of the list. pointer-events: none —
        pure decoration, never intercepts clicks or scroll. -->
-  <div class="history-meadow" aria-hidden="true">
+  <div class="history-meadow wf-rise" style="--wf-y:28px; --wf-dur:900ms; --wf-delay:150ms" aria-hidden="true">
     <img src="/fox/meadow-strip.svg" alt="" />
   </div>
 </section>
@@ -486,14 +493,22 @@
 
   /* Date group headers — label + count chip, no rule line (the card gaps
      already separate groups visually, per the playbook mock). */
+  /* A small pill that sticks while its day is on screen. It used to be a
+     full-width band of the page colour, which showed as a stripe wherever it
+     crossed the meadow. */
   .date-divider {
-    display: flex;
+    display: inline-flex;
+    align-self: flex-start;
     align-items: center;
     gap: 8px;
-    padding: 10px 4px 2px;
-    background: var(--bg-surface);
+    padding: 5px 10px 5px 8px;
+    margin: 6px 0 -2px -4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
     position: sticky;
-    top: 0;
+    top: 2px;
     z-index: 2;
   }
 

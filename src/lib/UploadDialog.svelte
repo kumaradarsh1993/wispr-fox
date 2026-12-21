@@ -675,6 +675,14 @@
   .file-row.err { background: var(--danger-fade); }
   .file-ic { color: var(--text-secondary); flex-shrink: 0; }
   .file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  /* The dialog settles in; the tick on a finished file lands with it. */
+  .backdrop { animation: dlg-fade 160ms ease backwards; }
+  .modal { animation: dlg-in 210ms var(--ease-standard) backwards; }
+  @keyframes dlg-fade { from { opacity: 0; } }
+  @keyframes dlg-in { from { opacity: 0; transform: translate(-50%, calc(-50% + 10px)) scale(0.985); } }
+  .fstate.done { animation: done-in 340ms var(--ease-standard) backwards; }
+  @keyframes done-in { from { opacity: 0; transform: scale(0.8); } }
+
   .fstate { font-size: 11px; font-weight: 600; flex-shrink: 0; }
   /* A stage can be a full sentence ("…reached its limit. Waiting 5m02s…"),
      so it may wrap instead of pushing the file name out of the row. */

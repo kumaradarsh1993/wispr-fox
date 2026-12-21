@@ -29,15 +29,29 @@ class FocusRequestStore {
 
 export const focusRequest = new FocusRequestStore();
 
-/** Scroll the element with `data-rec-id={id}` into view and flash it. */
+/** Scroll the element with `data-rec-id={id}` into view and flash a ring
+ *  around it three times.
+ *
+ *  Done with the Web Animations API, not a CSS class: the cards already carry
+ *  a CSS entrance animation, and swapping `animation` in and out through a
+ *  class would restart that entrance when the flash ends (the card would
+ *  vanish and rise again). */
 export function flashRow(id: string) {
   const el = document.querySelector<HTMLElement>(`[data-rec-id="${CSS.escape(id)}"]`);
   if (!el) return false;
-  el.scrollIntoView({ behavior: "smooth", block: "center" });
-  el.classList.remove("just-done");
-  // Restart the animation even when the same row flashes twice.
-  void el.offsetWidth;
-  el.classList.add("just-done");
-  setTimeout(() => el.classList.remove("just-done"), 2600);
+  const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  el.scrollIntoView({ behavior: calm ? "auto" : "smooth", block: "center" });
+  const style = getComputedStyle(el);
+  const colour = style.getPropertyValue("--convo").trim() || style.getPropertyValue("--accent").trim() || "#ec7c34";
+  const ring = `0 0 0 3px ${colour}`;
+  if (calm) {
+    // No pulsing: one steady ring for two seconds.
+    el.animate([{ boxShadow: ring }, { boxShadow: ring }], { duration: 2000 });
+  } else {
+    el.animate(
+      [{ boxShadow: "0 0 0 0 transparent" }, { boxShadow: ring }, { boxShadow: "0 0 0 0 transparent" }],
+      { duration: 850, iterations: 3, easing: "ease-in-out" },
+    );
+  }
   return true;
 }

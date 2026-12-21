@@ -11,6 +11,7 @@
   import Button from "$lib/ui/Button.svelte";
   import Segmented from "$lib/ui/Segmented.svelte";
   import { focusRequest, flashRow } from "$lib/focus-request.svelte";
+  import { providerLabel, shortModel } from "$lib/provider-options";
   import {
     accuracyText,
     applySpeakerNames,
@@ -192,6 +193,11 @@
     }
     return groups;
   });
+
+  // The first rows take a turn in the opening scene, after the header.
+  let enterTurn = $derived(
+    new Map(grouped.flatMap((g) => g.items).slice(0, 12).map((r, i) => [r.id, i + 2] as const)),
+  );
 
   function toggleRow(r: Recording) {
     expandedId = expandedId === r.id ? null : r.id;
@@ -422,8 +428,12 @@
   function engineLine(r: Recording): string {
     const doc = conversationDoc(r);
     const parts: string[] = [];
-    if (doc?.engine) parts.push(`Speakers: ${doc.engine.provider} ${doc.engine.model}`);
-    if (doc?.accuracy?.text) parts.push(`Whisper: ${doc.accuracy.provider} ${doc.accuracy.model}`);
+    // "Deepgram Nova-3", not the raw ids. A Whisper transcript that needed
+    // more than one engine already carries a full line in `model`.
+    const name = (provider: string, model: string) =>
+      model.includes("(") ? model : `${providerLabel(provider)} ${shortModel(model)}`;
+    if (doc?.engine) parts.push(`Speakers: ${name(doc.engine.provider, doc.engine.model)}`);
+    if (doc?.accuracy?.text) parts.push(`Whisper: ${name(doc.accuracy.provider, doc.accuracy.model)}`);
     return parts.join(" · ");
   }
 </script>
@@ -431,9 +441,10 @@
 <svelte:window onclick={() => (copyOpen = false)} onkeydown={(e) => { if (e.key === "Escape") copyOpen = false; }} />
 
 <section class="convos">
+  <div class="wf-sky wf-fade" style="--wf-dur:900ms" aria-hidden="true"></div>
   {#if selected}
     <!-- Reader -->
-    <header class="reader-head">
+    <header class="reader-head wf-rise">
       <Button tone="ghost" size="sm" onclick={() => (selectedId = null)} aria-label="Back to all conversations">
         <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
         All conversations
@@ -458,8 +469,9 @@
       </div>
     </header>
 
+    <div class="reader-scroll">
     <div class="reader-body">
-      <div class="reader-title">
+      <div class="reader-title wf-rise" style="--i:1">
         <h1>{titleOf(selected)}</h1>
         <p class="meta">{dateOf(selected)}{#if lengthOf(selected)} · {lengthOf(selected)}{/if}</p>
         {#if engineLine(selected)}<p class="meta faint">{engineLine(selected)}</p>{/if}
@@ -472,7 +484,7 @@
         {/if}
       </div>
 
-      <div class="passes" aria-label="Passes">
+      <div class="passes wf-rise" style="--i:2" aria-label="Passes">
         {#each selPasses as p (p.pass)}
           <div class="pass" data-state={p.state ?? "none"}>
             <span class="pass-name">{PASS_LABEL[p.pass]}</span>
@@ -498,7 +510,7 @@
 
       <Segmented options={viewOptions} bind:value={view} ariaLabel="Conversation view" />
 
-      <article class="view">
+      <article class="view wf-rise" style="--i:4">
         {#if view === "notes"}
           {#if noteBlocks.length}
             <div class="notes">
@@ -538,11 +550,12 @@
         {/if}
       </article>
     </div>
+    </div>
 
     <SpeakerLabelsDialog bind:open={speakersOpen} rec={selected} focus={focusSpeaker} onSaved={() => void refresh()} />
   {:else}
     <!-- List -->
-    <header class="list-head">
+    <header class="list-head wf-rise">
       <h1 class="page-title">Conversations</h1>
       <input type="search" class="search" placeholder="Search conversations…" bind:value={search} />
       <Button tone="secondary" onclick={openUpload} title="Upload a recorded conversation">
@@ -582,7 +595,14 @@
             {@const status = statusLine(r)}
             {@const isOpen = expandedId === r.id}
             {@const summary = summaryOf(r)}
-            <article class="row" class:expanded={isOpen} class:failed={status?.tone === "error"} data-rec-id={r.id}>
+            <article
+              class="row"
+              class:wf-rise={enterTurn.has(r.id)}
+              style={enterTurn.has(r.id) ? `--i:${enterTurn.get(r.id)}` : undefined}
+              class:expanded={isOpen}
+              class:failed={status?.tone === "error"}
+              data-rec-id={r.id}
+            >
               <button class="row-head" aria-expanded={isOpen} onclick={() => toggleRow(r)}>
                 <span class="row-title" class:untitled={!r.title}>{titleOf(r)}</span>
                 {#if chips(r).length > 1}<span class="row-chip">{chips(r).length} speakers</span>{/if}
@@ -599,7 +619,7 @@
                 </p>
               {/if}
               {#if isOpen}
-                <div class="row-more">
+                <div class="row-more wf-rise" style="--wf-y:6px; --wf-dur:240ms">
                   {#if chips(r).length}
                     <span class="chips">{#each chips(r) as c, i (i)}<span class="chip static">{c}</span>{/each}</span>
                   {/if}
@@ -628,6 +648,11 @@
     <div class="notice" data-tone={notice.tone} role="status">{notice.text}</div>
   {/if}
 
+  <!-- The same meadow as Home, pinned under the list. Decoration only. -->
+  <div class="convo-meadow wf-rise" style="--wf-y:28px; --wf-dur:900ms; --wf-delay:150ms" aria-hidden="true">
+    <img src="/fox/meadow-strip.svg" alt="" />
+  </div>
+
   {#if dragActive}
     <div class="drag-overlay" aria-hidden="true">
       <div class="drag-card"><p>Drop to transcribe as a conversation</p></div>
@@ -638,15 +663,25 @@
 </section>
 
 <style>
+  /* Same frame as Home: the header stays put, the list (or the reader)
+     scrolls under it, and the meadow sits pinned at the bottom. */
   .convos {
+    --convo: #3d7fc2;
     container: convos / inline-size;
     position: relative;
     display: flex;
     flex-direction: column;
     height: 100vh;
-    overflow-y: auto;
+    overflow: hidden;
     background: var(--bg-surface);
     color: var(--text-primary);
+  }
+  /* A cooler sky than Home's: the page's blue, so the two pages differ at
+     the first glance and not only by their cards. */
+  .convos :global(.wf-sky) {
+    background:
+      radial-gradient(52% 120% at 92% -30%, color-mix(in srgb, var(--convo) 20%, transparent), transparent 72%),
+      radial-gradient(40% 90% at 60% -45%, color-mix(in srgb, var(--convo) 8%, transparent), transparent 70%);
   }
   .list-head,
   .reader-head {
@@ -655,6 +690,40 @@
     gap: var(--sp-3);
     padding: 22px 28px 12px;
     flex-shrink: 0;
+    position: relative;
+    z-index: 1;
+  }
+  .reader-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    position: relative;
+    z-index: 1;
+  }
+  .convo-meadow {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    height: 130px;
+    overflow: hidden;
+    pointer-events: none;
+    opacity: 0.8;
+    z-index: 0;
+    mask-image: linear-gradient(to bottom, transparent 0%, #000 45%, #000 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 45%, #000 100%);
+  }
+  .convo-meadow img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: cover;
+    object-position: center bottom;
+  }
+  /* Painted for the light theme; a faint silhouette on the dark ones. */
+  :global(body[data-theme="dark"]) .convo-meadow { opacity: 0.22; }
+  @media (prefers-color-scheme: dark) {
+    :global(body[data-theme="auto"]) .convo-meadow { opacity: 0.22; }
   }
   .page-title {
     margin: 0;
@@ -681,21 +750,34 @@
      the same, but tinted blue with a blue rule so a conversation is never
      mistaken for a dictation at a glance. */
   .rows {
-    --convo: #3d7fc2;
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 2px 24px 40px;
+    /* Room for the last row to scroll clear of the meadow. */
+    padding: 2px 24px 130px;
+    position: relative;
+    z-index: 1;
   }
+  /* A small pill that sticks while its day is on screen. It used to be a
+     full-width band of the page colour, which showed as a stripe wherever it
+     crossed the meadow. */
   .date-divider {
-    display: flex;
+    display: inline-flex;
+    align-self: flex-start;
     align-items: center;
     gap: 8px;
-    padding: 10px 4px 2px;
+    padding: 5px 10px 5px 8px;
+    margin: 6px 0 -2px -4px;
+    border-radius: 999px;
     position: sticky;
-    top: 0;
+    top: 2px;
     z-index: 2;
-    background: var(--bg-surface);
+    background: color-mix(in srgb, var(--bg-surface) 86%, transparent);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
   }
   .date-label {
     font-size: 11px;
@@ -803,15 +885,7 @@
   .ex-more { margin: 0; font-size: var(--fs-xs); color: var(--text-secondary); }
   .row-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .row-engines { font-size: var(--fs-xs); color: var(--text-secondary); }
-  .row:global(.just-done) { animation: convo-just-done 0.85s ease-in-out 3; }
-  @keyframes convo-just-done {
-    0%,
-    100% { box-shadow: 0 0 0 0 transparent; }
-    50% { box-shadow: 0 0 0 3px var(--convo); }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .row:global(.just-done) { animation: none; outline: 2px solid var(--convo); }
-  }
+
 
   .chips { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip {
@@ -826,6 +900,16 @@
   }
   button.chip { cursor: pointer; }
   button.chip:hover { border-color: var(--accent); }
+  /* Inside a blue row the speakers are blue too. */
+  .rows .chip {
+    background: color-mix(in srgb, var(--bg-card) 76%, var(--convo) 24%);
+    color: var(--convo);
+  }
+  /* The blue needs to be lighter to read on the dark themes. */
+  :global(body[data-theme="dark"]) .convos { --convo: #74abe3; }
+  @media (prefers-color-scheme: dark) {
+    :global(body[data-theme="auto"]) .convos { --convo: #74abe3; }
+  }
 
   /* Reader */
   .reader-actions { display: flex; gap: var(--sp-2); margin-left: auto; align-items: center; }
@@ -862,7 +946,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-4);
-    padding: 0 28px 48px;
+    /* Bottom room so the last paragraph scrolls clear of the meadow. */
+    padding: 0 28px 140px;
     max-width: 920px;
     width: 100%;
     box-sizing: border-box;
@@ -947,6 +1032,8 @@
     padding: 40px;
     text-align: center;
     color: var(--text-secondary);
+    position: relative;
+    z-index: 1;
   }
   .empty-fox { width: 160px; height: 160px; object-fit: contain; }
   .empty-title { margin: 0; font-size: 17px; font-weight: 600; color: var(--text-primary); }

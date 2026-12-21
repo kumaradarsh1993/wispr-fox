@@ -285,12 +285,69 @@ textarea:focus-visible {
   line-height: var(--lh-body);
 }
 
+/* ── Opening scene ──────────────────────────────────────────────────────────
+   One entrance for the whole window: things settle upwards into place, a few
+   tens of milliseconds apart, and nothing bounces. An element opts in with
+   `wf-rise` (or `wf-slide` from the left, `wf-pop` for the fox) and takes its
+   turn from `--i`.
+
+   `backwards` fill only: after the entrance an element has NO transform left
+   on it. A lingering transform would turn it into the containing block for
+   every `position: fixed` dialog inside it, and the dialogs would centre in
+   the card instead of the window.
+
+   The keyframes exist twice (…-a / …-b) so the entrance can play again when
+   the window is reopened from the tray: the layout flips `data-open` on
+   <body>, the animation NAME changes, and every element restarts without
+   being re-created (re-creating the page would drop its scroll and state). */
+@keyframes wf-rise-a { from { opacity: 0; transform: translateY(var(--wf-y, 10px)); } }
+@keyframes wf-rise-b { from { opacity: 0; transform: translateY(var(--wf-y, 10px)); } }
+@keyframes wf-slide-a { from { opacity: 0; transform: translateX(-10px); } }
+@keyframes wf-slide-b { from { opacity: 0; transform: translateX(-10px); } }
+@keyframes wf-pop-a { from { opacity: 0; transform: scale(0.82) rotate(-10deg); } }
+@keyframes wf-pop-b { from { opacity: 0; transform: scale(0.82) rotate(-10deg); } }
+@keyframes wf-fade-a { from { opacity: 0; } }
+@keyframes wf-fade-b { from { opacity: 0; } }
+
+.wf-rise,
+.wf-slide,
+.wf-pop,
+.wf-fade {
+  animation-duration: var(--wf-dur, 420ms);
+  animation-timing-function: var(--ease-standard);
+  animation-fill-mode: backwards;
+  animation-delay: calc(var(--i, 0) * 38ms + var(--wf-delay, 0ms));
+}
+.wf-rise { animation-name: wf-rise-a; }
+.wf-slide { animation-name: wf-slide-a; }
+.wf-pop { animation-name: wf-pop-a; }
+.wf-fade { animation-name: wf-fade-a; }
+body[data-open="b"] .wf-rise { animation-name: wf-rise-b; }
+body[data-open="b"] .wf-slide { animation-name: wf-slide-b; }
+body[data-open="b"] .wf-pop { animation-name: wf-pop-b; }
+body[data-open="b"] .wf-fade { animation-name: wf-fade-b; }
+
+/* A page's backdrop: warm light falling in from the top right, the meadow's
+   sky. Sits under the content and never takes a click. The accent colour
+   keeps it right in every theme (sunlight on cream, firelight on brown). */
+.wf-sky {
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 170px;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(52% 120% at 92% -30%, color-mix(in srgb, var(--accent) 17%, transparent), transparent 72%),
+    radial-gradient(40% 90% at 60% -45%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     scroll-behavior: auto !important;
     animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 1ms !important;
   }

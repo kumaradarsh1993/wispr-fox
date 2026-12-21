@@ -14,7 +14,9 @@
   import { deviceGlyph, deviceDisplayName } from "./device-icons";
   import { askConfirm, showMessage } from "./dialogs";
 
-  let { rec } = $props<{ rec: Recording }>();
+  // `enter` = this card's turn in the opening scene (see app.css). Null for
+  // cards far down the list, which are simply there.
+  let { rec, enter = null } = $props<{ rec: Recording; enter?: number | null }>();
 
   type Tab = "raw" | "cleaned" | "drafted" | "meeting_notes";
 
@@ -130,6 +132,22 @@
     if (!ev) return null;
     return ev.msg.slice("engine · ".length, -" (fallback)".length).trim();
   });
+  /** "Groq Whisper Large v3 (parts 1-2) + Groq Whisper Large v3 Turbo (part 3)"
+   *  → "Large v3 + Turbo". The chip sits beside the title, so it stays short;
+   *  the full line is its tooltip. */
+  function shortEngines(summary: string): string {
+    const short: Record<string, string> = {
+      "Groq Whisper Large v3": "Large v3",
+      "Groq Whisper Large v3 Turbo": "Turbo",
+      "Deepgram Nova-3": "Nova-3",
+      "Deepgram Whisper Large": "Deepgram Whisper",
+    };
+    const names = summary
+      .split(" + ")
+      .map((s) => s.replace(/\s*\(parts? [^)]*\)\s*$/, "").trim())
+      .map((n) => short[n] ?? n);
+    return [...new Set(names)].join(" + ");
+  }
   let hasTiming = $derived(
     rec.stt_ms != null || rec.cleanup_ms != null || rec.total_ms != null || timeline.length > 0,
   );
@@ -443,6 +461,8 @@
      never inherit the old nested-interactive ambiguity. -->
 <article
   class="row"
+  class:wf-rise={enter != null}
+  style={enter != null ? `--i:${enter}` : undefined}
   class:expanded
   class:error-row={isError}
   class:meeting-row={rec.is_meeting}
@@ -483,7 +503,7 @@
         <span class="kind-chip" class:kind-failed={isError}>{kindChip}</span>
       {/if}
       {#if fallbackEngine && !isError}
-        <span class="kind-chip fallback-chip" title={`The first engine failed, so this was transcribed by ${fallbackEngine}`}>via {fallbackEngine.replace(/^Groq /, "")}</span>
+        <span class="kind-chip fallback-chip" title={`Your first engine could not take all of this. Transcribed by: ${fallbackEngine}`}>via {shortEngines(fallbackEngine)}</span>
       {/if}
 
       <span class="meta-spacer"></span>
@@ -1041,21 +1061,14 @@
     .live-dot { animation: none; }
   }
 
+  /* Gives way before the title does: a long engine line must never squeeze
+     the note's name down to one letter. */
   .kind-chip.fallback-chip {
-    max-width: 260px;
+    flex: 0 2 auto;
+    min-width: 72px;
+    max-width: 200px;
     font-weight: 500;
     font-style: italic;
-  }
-
-  .row:global(.just-done) {
-    animation: row-just-done 0.85s ease-in-out 3;
-  }
-  @keyframes row-just-done {
-    0%, 100% { box-shadow: 0 0 0 0 transparent; }
-    50% { box-shadow: 0 0 0 3px var(--accent); }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .row:global(.just-done) { animation: none; outline: 2px solid var(--accent); }
   }
 
   .kind-chip.kind-failed {

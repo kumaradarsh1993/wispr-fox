@@ -251,9 +251,36 @@
       unlistenFlow = u;
       void api.getFlowSnapshot().then(applySnapshot).catch(() => {});
     });
+
+    // Play the opening scene again when the window comes back from hidden.
+    // Flipping `data-open` renames the entrance animations (see app.css), so
+    // everything settles in again without the page being re-created.
+    //   - Rust says so when the tray icon or the show/hide hotkey opens a
+    //     hidden window. On Windows the page first loads while the window is
+    //     still hidden, so this is what makes the opening visible at all.
+    //   - Coming back after the page was out of sight for a couple of minutes
+    //     counts too. Shorter absences (a switch to another app and back)
+    //     don't, or the list would shimmer every time it is glanced at.
+    let lastOpening = Date.now();
+    let hiddenAt = 0;
+    const playOpening = () => {
+      if (Date.now() - lastOpening < 1500) return;
+      lastOpening = Date.now();
+      document.body.dataset.open = document.body.dataset.open === "b" ? "a" : "b";
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") hiddenAt = Date.now();
+      else if (hiddenAt && Date.now() - hiddenAt > 120_000) playOpening();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    let unlistenOpened: (() => void) | undefined;
+    listen("wispr:window_opened", playOpening).then((u) => (unlistenOpened = u));
+
     return () => {
       unlisten?.();
       unlistenFlow?.();
+      unlistenOpened?.();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   });
 
@@ -393,7 +420,7 @@
                bold flat fox face matches the design playbook reference
                far better than the inline SVG placeholder did. -->
           <span class="brand-mark">
-            <img src="/fox/fox-favicon.png" alt="" />
+            <img class="wf-pop" style="--wf-dur:520ms" src="/fox/fox-favicon.png" alt="" />
           </span>
           {#if !collapsed}
             <span class="brand-text">wispr-fox</span>
@@ -432,8 +459,8 @@
         {/snippet}
 
         <nav class="nav">
-          {#each navItems as item (item.href)}
-            <a href={item.href} class="nav-item" class:active={isActive(item.href)}>
+          {#each navItems as item, i (item.href)}
+            <a href={item.href} class="nav-item wf-slide" style="--i:{i + 1}" class:active={isActive(item.href)}>
               <span class="nav-icon">{@render navIcon(item.icon)}</span>
               {#if !collapsed}<span class="nav-label">{item.label}</span>{/if}
             </a>
@@ -441,7 +468,7 @@
         </nav>
 
         {#if !collapsed}
-          <div class="hotkey-reminder">
+          <div class="hotkey-reminder wf-slide" style="--i:6">
             <div class="hk-title">Dictation keys</div>
             <div class="hk-row">
               <span class="hk-mode">Transcribe</span>
@@ -459,7 +486,7 @@
         {/if}
 
         {#if !collapsed}
-          <section class="quick-card" aria-label="Quick controls">
+          <section class="quick-card wf-slide" style="--i:8" aria-label="Quick controls">
             <div class="quick-head">
               <div>
                 <span class="quick-kicker">Ready to write</span>
