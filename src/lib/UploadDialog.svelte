@@ -391,7 +391,8 @@
               </svg>
               <span class="file-name" title={p}>{baseName(p)}</span>
               {#if statuses[p] === "working"}
-                <span class="fstate working" title={stageText}>{stageText || "Working…"}{#if elapsed} · {elapsed}{/if}</span>
+                {#if elapsed}<span class="fclock">{elapsed}</span>{/if}
+                <span class="fstate working">{stageText || "Working…"}</span>
               {:else if statuses[p] === "queued"}
                 <span class="fstate queued">Queued</span>
               {:else if statuses[p] === "done"}
@@ -545,7 +546,7 @@
           {finishedKind === "conversation" ? "Added to Conversations." : "Added to Home."}
         </span>
       {:else if running}
-        <span class="hint-msg">{doneCount + errCount} of {runPaths.length} done{#if elapsed} · {elapsed} on this file{/if}. You can hide this; it keeps working.</span>
+        <span class="hint-msg">{doneCount + errCount} of {runPaths.length} done. You can hide this; it keeps working.</span>
       {:else}
         <span class="hint-msg">
           {paths.length === 0 ? "Add at least one audio file." : `${paths.length} file${paths.length === 1 ? "" : "s"} ready.`}
@@ -685,14 +686,20 @@
 
   .fstate { font-size: 11px; font-weight: 600; flex-shrink: 0; }
   /* A stage can be a full sentence ("…reached its limit. Waiting 5m02s…"),
-     so it may wrap instead of pushing the file name out of the row. */
+     so it gets its own line under the file name instead of squeezing it. */
+  .file-row { flex-wrap: wrap; }
   .fstate.working {
     color: var(--accent);
-    flex-shrink: 1;
+    flex: 1 0 100%;
     min-width: 0;
-    max-width: 68%;
-    text-align: right;
-    line-height: 1.35;
+    padding-left: 23px;
+    line-height: 1.4;
+  }
+  .fclock {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
     font-variant-numeric: tabular-nums;
   }
   .fstate.queued { color: var(--text-secondary); }

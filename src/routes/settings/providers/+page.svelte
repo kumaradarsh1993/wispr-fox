@@ -210,13 +210,14 @@
       <span>When an engine fails, try the next one instead of failing the note</span>
     </label>
     {#if settings.s.stt_fallback}
+      <div class="fallback-box">
       <p class="hint">
         Order with Groq: {settings.s.stt_model === "whisper-large-v3-turbo" ? "Whisper Turbo → Whisper Large v3" : "Whisper Large v3 → Whisper Turbo"} → Deepgram.
         Groq's free tier allows 30 minutes of audio an hour per Whisper model, so the second Groq model usually takes over first.
         An engine that is at its limit is skipped until it frees up, then used again; the card shows which engine did the work.
         A conversation's Whisper transcript stays on Large v3, never Turbo: it waits a few minutes for Groq when it has to.
       </p>
-      <div class="field-block field-half">
+      <div class="field-block">
         <label for="stt-fallback-model">Last fallback (Deepgram)</label>
         <select
           id="stt-fallback-model"
@@ -228,6 +229,7 @@
           <option value="whisper-large">Whisper Large (v2): closer to Groq's wording, but minutes per 10 minutes of audio</option>
         </select>
         {#if !sttReady(secretCheck, "deepgram")}<p class="hint">Add a Deepgram key to use it.</p>{/if}
+      </div>
       </div>
     {/if}
   </div>
@@ -492,6 +494,17 @@
 </section>
 
 <style>
+  /* The fallback details hang under their checkbox, lined up with its text. */
+  .fallback-box {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin: 8px 0 0 24px;
+    max-width: 620px;
+  }
+  .fallback-box :global(.hint) { margin: 0; }
+  .fallback-box :global(.field-block) { margin-bottom: 0; }
+
   .provider-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
