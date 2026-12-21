@@ -33,6 +33,14 @@
   let selectedId = $state<string | null>(null);
   /** The row opened a bit in the list (not the full reader). */
   let expandedId = $state<string | null>(null);
+  /** The newest step the backend reported per conversation while a pass
+   *  runs, e.g. "Whisper: … reached its limit. Waiting 5m02s…". */
+  let stages = $state<Record<string, string>>({});
+  /** The Whisper pass's own step, without its prefix; null for other steps. */
+  function whisperStage(id: string): string | null {
+    const s = stages[id];
+    return s?.startsWith("Whisper: ") ? s.slice("Whisper: ".length) : null;
+  }
   let uploadOpen = $state(false);
   let stagedPaths = $state<string[]>([]);
   let dragActive = $state(false);
@@ -89,6 +97,9 @@
     void refresh().then(applyFocus);
     const unsubs: (() => void)[] = [];
     listen("wispr:history_changed", () => void refresh()).then((u) => unsubs.push(u)).catch(() => {});
+    listen<{ id: string; stage: string }>("wispr:job_stage", (e) => {
+      stages = { ...stages, [e.payload.id]: e.payload.stage };
+    }).then((u) => unsubs.push(u)).catch(() => {});
     onFlowState((s) => { if (s === "idle") void refresh(); }).then((u) => unsubs.push(u)).catch(() => {});
     // Dropping audio here means "this is a conversation".
     getCurrentWebview()
@@ -472,6 +483,9 @@
               {:else}Not made{/if}
             </span>
             {#if p.state === "failed" && p.error}<span class="pass-err" title={p.error}>{p.error}</span>{/if}
+            {#if p.pass === "accuracy" && (retrying.accuracy || p.state === "running") && whisperStage(selected.id)}
+              <span class="pass-err" title={whisperStage(selected.id)}>{whisperStage(selected.id)}</span>
+            {/if}
             {#if canRetry(p.pass, p.state) && !retrying[p.pass] && (p.state !== "done" || p.pass === "notes")}
               <Button tone={p.state === "failed" ? "primary" : "ghost"} size="sm" onclick={() => retry(p.pass)}>{retryLabel(p.pass, p.state)}</Button>
             {/if}
@@ -579,7 +593,11 @@
               {#if summary}
                 <p class="row-summary" class:clamped={!isOpen}>{summary}</p>
               {/if}
-              {#if status}<p class="row-status" data-tone={status.tone}>{status.text}</p>{/if}
+              {#if status}
+                <p class="row-status" data-tone={status.tone}>
+                  {status.text}{#if status.tone === "busy" && stages[r.id]} {stages[r.id]}{/if}
+                </p>
+              {/if}
               {#if isOpen}
                 <div class="row-more">
                   {#if chips(r).length}

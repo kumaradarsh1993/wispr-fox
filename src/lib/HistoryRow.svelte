@@ -58,6 +58,14 @@
   let copyableText = $derived(applySpeakerNames(displayedText, names));
   let readableBlocks = $derived(copyableText.split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean));
   let isError = $derived(rec.status === "error");
+  // A transcription still in flight shows what it is doing right now: the
+  // newest line the backend saved to the event log ("Transcribing part 2 of 3
+  // with …", "… is at its limit. Using …"), not "(no transcript)".
+  let liveStage = $derived.by<string | null>(() => {
+    if (rec.status !== "transcribing" || rec.transcript) return null;
+    const last = timeline.at(-1)?.msg;
+    return typeof last === "string" && last ? last : "Transcribing…";
+  });
   // An AI version that fell back to the raw transcript. clippy.rs returns the
   // INPUT unchanged whenever the model times out or errors, recording why in
   // clippy_note — so without this the tab shows the raw transcript and looks
@@ -689,6 +697,8 @@
           <div class="speaker-block"><strong>{namedSpeaker(turn.speaker, names)}</strong><p>{turn.text}</p></div>
         {/each}
       </div>
+    {:else if liveStage}
+      <p class="live-stage" role="status"><span class="live-dot" aria-hidden="true"></span>{liveStage}</p>
     {:else}
       <div class="text readable-text">
         {#each readableBlocks as block}
@@ -1005,6 +1015,30 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .live-stage {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0;
+    font-size: 13px;
+    color: var(--accent);
+  }
+  .live-dot {
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: live-pulse 1.2s ease-in-out infinite;
+  }
+  @keyframes live-pulse {
+    0%, 100% { opacity: 0.35; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .live-dot { animation: none; }
   }
 
   .kind-chip.fallback-chip {

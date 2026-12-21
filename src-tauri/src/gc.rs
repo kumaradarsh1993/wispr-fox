@@ -18,6 +18,13 @@ const TICK: Duration = Duration::from_secs(3600);
 
 pub fn spawn(history: History, settings: Arc<Mutex<AppSettings>>) {
     tauri::async_runtime::spawn(async move {
+        // Once per launch: part files a transcription left behind when the
+        // app was closed mid-run (125 MB for a 32-minute upload).
+        let audio_dir = current_audio_dir();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::stt::chain::cleanup_stale_parts(audio_dir.as_deref())
+        })
+        .await;
         let mut interval = tokio::time::interval(TICK);
         loop {
             interval.tick().await;

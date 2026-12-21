@@ -697,6 +697,17 @@ impl History {
         Ok(())
     }
 
+    /// Replace a row's event log while its run is still going. The timings
+    /// are written with the final log by `set_timings`.
+    pub fn set_event_log(&self, id: &str, event_log: &str) -> Result<()> {
+        let conn = self.inner.lock();
+        conn.execute(
+            "UPDATE recordings SET event_log = ?1 WHERE id = ?2",
+            params![event_log, id],
+        )?;
+        Ok(())
+    }
+
     /// Add one line to a row's event log after its run has finished (a title
     /// that failed in the background, say). `ms` is the time since the row
     /// was created, so the line sorts after the run's own events.
@@ -888,6 +899,55 @@ impl History {
     ///
     /// Returns the count of rows recovered, for logging.
     pub fn recover_stranded(&self) -> Result<usize> {
+        let n = self.recover_stranded_rows()?;
+        // After the rows: a conversation whose speakers were saved before the
+        // app exited is a finished conversation with one unfinished pass, not
+        // a failed upload.
+        let c = self.recover_stranded_conversations().unwrap_or(0);
+        Ok(n + c)
+    }
+
+    /// Conversations keep a state per pass inside their envelope. A pass left
+    /// at `running` by an app exit would say "Working…" forever, so mark it
+    /// failed (which shows its Retry button), and put the row back to `done`
+    /// when it already has a transcript to read.
+    fn recover_stranded_conversations(&self) -> Result<usize> {
+        use crate::conversation::{Pass, PassState, TurnsDoc};
+        let rows: Vec<(String, String)> = {
+            let conn = self.inner.lock();
+            let mut stmt = conn.prepare(
+                "SELECT id, speaker_turns FROM recordings
+                 WHERE is_meeting = 1 AND COALESCE(remote, 0) = 0
+                   AND speaker_turns LIKE '%\"running\"%'",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let mut fixed = 0;
+        for (id, json) in rows {
+            let Some(mut doc) = TurnsDoc::parse(&json) else { continue };
+            let mut changed = false;
+            for pass in [Pass::Speakers, Pass::Accuracy, Pass::Notes] {
+                if doc.state(pass) == Some(PassState::Running) {
+                    doc.fail(pass, "Interrupted: the app was closed before this finished. Retry it here.");
+                    changed = true;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            self.set_speaker_turns(&id, &doc.to_json())?;
+            if doc.has_transcript() {
+                self.set_done_after_retry(&id)?;
+            }
+            fixed += 1;
+        }
+        Ok(fixed)
+    }
+
+    fn recover_stranded_rows(&self) -> Result<usize> {
         let conn = self.inner.lock();
         let n = conn.execute(
             r#"UPDATE recordings
@@ -1337,6 +1397,51 @@ mod tests {
         assert_eq!(r.cleaned_text.as_deref(), Some("Hello world."));
         assert_eq!(r.status, Status::Done);
         assert!(r.clippy_used);
+    }
+
+    /// The app is closed while a conversation's Whisper pass is still waiting
+    /// for Groq. Its speakers were already saved, so on the next launch it
+    /// must read as a finished conversation with a Whisper pass to retry, not
+    /// as a failed upload, and not as "Working…" forever.
+    #[test]
+    fn an_interrupted_conversation_keeps_its_speakers_and_offers_a_retry() {
+        use crate::conversation::{EngineInfo, Pass, PassState, TurnsDoc};
+        let tmp = TempDir::new().unwrap();
+        let h = History::open(&tmp.path().join("h.sqlite")).unwrap();
+        let id = h
+            .insert_upload(&PathBuf::from("talk.m4a"), ClippyMode::Light, "Test Device")
+            .unwrap();
+        let mut doc = TurnsDoc::default();
+        doc.set_state(Pass::Accuracy, PassState::Running);
+        doc.set_state(Pass::Notes, PassState::Running);
+        doc.apply_speakers(Ok((
+            vec![crate::stt::SpeakerTurn { speaker: "Speaker 1".into(), text: "hi".into(), start: Some(0.0), end: Some(1.0) }],
+            EngineInfo { provider: "deepgram".into(), model: "nova-3".into() },
+        )));
+        h.set_meeting_metadata(&id, true, true, Some(&doc.to_json())).unwrap();
+        h.set_transcript(&id, "Speaker 1: hi", "deepgram").unwrap();
+        h.update_status(&id, Status::Transcribing).unwrap();
+
+        // A second upload that never got anywhere stays a failed upload.
+        let dead = h
+            .insert_upload(&PathBuf::from("dead.m4a"), ClippyMode::Light, "Test Device")
+            .unwrap();
+        h.update_status(&dead, Status::Transcribing).unwrap();
+
+        assert_eq!(h.recover_stranded().unwrap(), 3, "2 rows + 1 conversation envelope");
+
+        let r = h.get(&id).unwrap().unwrap();
+        assert_eq!(r.status, Status::Done);
+        assert!(r.error.is_none());
+        let doc = TurnsDoc::parse(r.speaker_turns.as_deref().unwrap()).unwrap();
+        assert_eq!(doc.state(Pass::Speakers), Some(PassState::Done));
+        assert_eq!(doc.state(Pass::Accuracy), Some(PassState::Failed));
+        assert_eq!(doc.state(Pass::Notes), Some(PassState::Failed));
+        assert!(doc.errors.get("accuracy").unwrap().starts_with("Interrupted"));
+
+        let d = h.get(&dead).unwrap().unwrap();
+        assert_eq!(d.status, Status::Error);
+        assert_eq!(h.recover_stranded().unwrap(), 0, "nothing left to recover");
     }
 
     fn remote_note(id: &str, names: Option<&str>) -> RemoteNote {

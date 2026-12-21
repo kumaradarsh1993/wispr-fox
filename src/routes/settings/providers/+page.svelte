@@ -213,7 +213,8 @@
       <p class="hint">
         Order with Groq: {settings.s.stt_model === "whisper-large-v3-turbo" ? "Whisper Turbo → Whisper Large v3" : "Whisper Large v3 → Whisper Turbo"} → Deepgram.
         Groq's free tier allows 30 minutes of audio an hour per Whisper model, so the second Groq model usually takes over first.
-        Conversations use Large v3, then Deepgram's Whisper, never Turbo. The floater says when an engine hands over.
+        An engine that is at its limit is skipped until it frees up, then used again; the card shows which engine did the work.
+        A conversation's Whisper transcript stays on Large v3, never Turbo: it waits a few minutes for Groq when it has to.
       </p>
       <div class="field-block field-half">
         <label for="stt-fallback-model">Last fallback (Deepgram)</label>
@@ -223,8 +224,8 @@
           disabled={!sttReady(secretCheck, "deepgram")}
           onchange={(e) => settings.set("stt_fallback_model", (e.currentTarget as HTMLSelectElement).value)}
         >
-          <option value="whisper-large">Whisper Large (v2), closest to Groq's wording</option>
-          <option value="nova-3">Nova-3, fastest</option>
+          <option value="nova-3">Nova-3: seconds, even for an hour of audio (recommended)</option>
+          <option value="whisper-large">Whisper Large (v2): closer to Groq's wording, but minutes per 10 minutes of audio</option>
         </select>
         {#if !sttReady(secretCheck, "deepgram")}<p class="hint">Add a Deepgram key to use it.</p>{/if}
       </div>

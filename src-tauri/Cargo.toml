@@ -1,6 +1,6 @@
 [package]
 name = "wispr-fox"
-version = "3.8.0-nightly.1"
+version = "3.8.0-nightly.2"
 description = "WisperFlow-style desktop dictation: hotkey speech-to-text with optional LLM cleanup"
 authors = ["wispr-fox contributors"]
 edition = "2021"
@@ -142,7 +142,7 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 
 [profile.release]
 # Trade a few percent of binary size for build reliability on lower-RAM

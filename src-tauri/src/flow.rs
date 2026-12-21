@@ -510,12 +510,14 @@ fn optional_engine(provider: &str, model: &str) -> Option<Engine> {
     Some(Engine { stt, provider: provider.to_string(), model: model.to_string() })
 }
 
-/// The Deepgram model used as the last fallback.
+/// The Deepgram model used as the last fallback: Nova-3 (seconds for an
+/// hour of audio) unless the user picked Deepgram's hosted Whisper, which
+/// takes minutes for a 10-minute part.
 fn fallback_deepgram_model(s: &AppSettings) -> &str {
     if crate::stt::deepgram::is_supported_model(&s.stt_fallback_model) {
         &s.stt_fallback_model
     } else {
-        crate::stt::deepgram::WHISPER_MODEL
+        crate::stt::deepgram::DEFAULT_MODEL
     }
 }
 
@@ -589,24 +591,13 @@ fn fallback_note(engines: &[Engine]) -> String {
     format!(" · then {rest}")
 }
 
-/// One request's deadline inside a chain, for a part of `bytes`. Covers the
-/// Groq client's own retries on a flaky network (3 × 30 s) and the size-scaled
-/// upload time, so a hung engine hands over instead of eating the whole run.
-fn chain_attempt_timeout(bytes: u64) -> std::time::Duration {
-    (crate::stt::scaled_request_timeout(bytes) + std::time::Duration::from_secs(30))
-        .max(std::time::Duration::from_secs(100))
-}
-
-/// Outer cap for a whole chain run: every part once, plus one extra attempt
-/// per engine change.
-fn chain_total_timeout(parts: &[PathBuf], engines: usize) -> std::time::Duration {
-    let biggest = parts
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
-        .max()
-        .unwrap_or(0);
-    chain_attempt_timeout(biggest) * (parts.len() + engines.saturating_sub(1)).max(1) as u32
-}
+/// How long a conversation's Whisper pass may wait for Groq's Large v3
+/// budget instead of leaving it. Groq refills half a second of audio per
+/// second, so the last part of a 33-minute file frees up in about 5 minutes.
+const ACCURACY_WAIT: stt_chain::WaitPolicy = stt_chain::WaitPolicy {
+    max_single: std::time::Duration::from_secs(390),
+    max_total: std::time::Duration::from_secs(840),
+};
 
 /// Lightweight per-recording flight recorder. Collects timestamped one-line
 /// events (`ms` = elapsed since pipeline start) plus the two headline stage
@@ -1974,15 +1965,28 @@ impl Flow {
         };
         // Tell the floater about every engine change while it happens: "Groq
         // Whisper Large v3 failed (hourly audio limit). Trying … Turbo…".
+        // An engine skipped because it is still at a known limit changes the
+        // floater's label without a notice: saying it on every dictation for
+        // the next few minutes would be noise. The card shows "via …".
         let app_for_events = app.clone();
         let notify = move |e: &ChainEvent| {
-            if let ChainEvent::Fallback { to_provider, .. } = e {
+            if let Some(provider) = e.next_provider() {
+                let _ = app_for_events.emit("wispr:stt_provider", provider);
+            }
+            if matches!(e, ChainEvent::Fallback { .. }) {
                 let _ = app_for_events.emit("wispr:clippy_message", e.message());
-                let _ = app_for_events.emit("wispr:stt_provider", to_provider.as_str());
             }
         };
         let stt_result = self
-            .run_stt_chain(&engines, &stt_input, &stt_opts, &mut tl, &notify)
+            .run_stt_chain(
+                &engines,
+                &stt_input,
+                &stt_opts,
+                &mut tl,
+                None,
+                Some((app, record_id.as_str())),
+                &notify,
+            )
             .await;
         let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
         tl.stt_ms = Some(stt_elapsed);
@@ -2003,7 +2007,7 @@ impl Flow {
             }
             Ok(o) => o,
         };
-        if outcome.fell_back() {
+        if outcome.fell_back() && outcome.live_failures > 0 {
             let _ = app.emit(
                 "wispr:clippy_message",
                 format!("Transcribed with {}", outcome.summary()),
@@ -2593,7 +2597,15 @@ impl Flow {
             ));
             let notify = |e: &ChainEvent| stage(&e.message());
             let result = self
-                .run_stt_chain(&engines, audio_path, &stt_opts, &mut tl, &notify)
+                .run_stt_chain(
+                    &engines,
+                    audio_path,
+                    &stt_opts,
+                    &mut tl,
+                    None,
+                    Some((app, record_id)),
+                    &notify,
+                )
                 .await;
             let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
             tl.stt_ms = Some(stt_elapsed);
@@ -3077,7 +3089,15 @@ impl Flow {
                 );
             };
             let result = self
-                .run_stt_chain(&engines, &rec.audio_path, &retry_opts, &mut tl, &notify)
+                .run_stt_chain(
+                    &engines,
+                    &rec.audio_path,
+                    &retry_opts,
+                    &mut tl,
+                    None,
+                    Some((app, record_id)),
+                    &notify,
+                )
                 .await;
             let stt_elapsed = stt_t0.elapsed().as_millis() as i64;
             tl.stt_ms = Some(stt_elapsed);
@@ -3306,8 +3326,39 @@ impl Flow {
 
         // Speakers and accuracy are independent requests against different
         // providers, so run them side by side.
+        //
+        // The speakers are saved the moment they arrive, not after both
+        // passes: the Whisper pass may wait minutes for Groq's hourly budget,
+        // and the conversation should be readable meanwhile (and keep its
+        // speakers if the app is closed before Whisper finishes).
         let t0 = std::time::Instant::now();
-        let speakers_fut = self.run_speakers_pass(&dest, &speakers_provider, &speakers_model);
+        let doc_cell = Mutex::new(doc);
+        let speakers_fut = async {
+            let r = self.run_speakers_pass(&dest, &speakers_provider, &speakers_model).await;
+            let mut d = doc_cell.lock();
+            let (line, dur) = match r {
+                Ok(out) => {
+                    let line = format!("speakers ok · {} turns", out.turns.len());
+                    let dur = out.duration.or_else(|| out.turns.last().and_then(|t| t.end));
+                    d.apply_speakers(Ok((out.turns, out.engine)));
+                    (line, dur)
+                }
+                Err(e) => {
+                    let line = format!("speakers FAILED · {e}");
+                    d.apply_speakers(Err(e));
+                    (line, None)
+                }
+            };
+            let _ = self.write_conversation_transcript(&record_id, &d);
+            let _ = self.history.set_speaker_turns(&record_id, &d.to_json());
+            drop(d);
+            if let Some(secs) = dur {
+                let ms = (secs * 1000.0) as i64;
+                let _ = self.history.set_duration(&record_id, ms, ms);
+            }
+            let _ = app.emit("wispr:history_changed", ());
+            (line, dur, t0.elapsed().as_millis() as u64)
+        };
         let rid_for_events = record_id.clone();
         let whisper_event = |e: &ChainEvent| {
             let _ = app.emit(
@@ -3317,26 +3368,17 @@ impl Flow {
         };
         let accuracy_fut = async {
             if req.accuracy {
-                Some(self.run_accuracy_pass(&dest, &whisper_event).await)
+                Some(self.run_accuracy_pass(&dest, None, &whisper_event).await)
             } else {
                 None
             }
         };
-        let (speakers, accuracy) = tokio::join!(speakers_fut, accuracy_fut);
+        let ((speakers_line, speakers_dur, speakers_ms), accuracy) = tokio::join!(speakers_fut, accuracy_fut);
         tl.stt_ms = Some(t0.elapsed().as_millis() as i64);
+        let mut doc = doc_cell.into_inner();
+        tl.mark_at(speakers_ms, speakers_line);
 
-        let mut duration: Option<f64> = None;
-        match speakers {
-            Ok(out) => {
-                tl.mark(format!("speakers ok · {} turns", out.turns.len()));
-                duration = out.duration;
-                doc.apply_speakers(Ok((out.turns, out.engine)));
-            }
-            Err(e) => {
-                tl.mark(format!("speakers FAILED · {e}"));
-                doc.apply_speakers(Err(e));
-            }
-        }
+        let mut duration: Option<f64> = speakers_dur;
         if let Some(acc) = accuracy {
             match acc {
                 Ok((a, d, log)) => {
@@ -3469,7 +3511,7 @@ impl Flow {
                     );
                 };
                 let r = self
-                    .run_accuracy_pass(&rec.audio_path, &on_event)
+                    .run_accuracy_pass(&rec.audio_path, None, &on_event)
                     .await
                     .map(|(a, _, _)| a);
                 doc.apply_accuracy(r);
@@ -3605,12 +3647,18 @@ impl Flow {
     /// the engine that did it. Every part and every engine change is logged
     /// on `tl`, and `notify` sees each event as it happens (the floater and
     /// the upload dialog show them).
+    ///
+    /// `live` names the row being transcribed: its event log is then saved on
+    /// every event, not only at the end, so a slow run shows what it is doing
+    /// and an interrupted one keeps its story.
     async fn run_stt_chain(
         &self,
         engines: &[Engine],
         audio: &std::path::Path,
         opts: &crate::stt::SttOptions,
         tl: &mut Timeline,
+        wait: Option<stt_chain::WaitPolicy>,
+        live: Option<(&AppHandle, &str)>,
         notify: &(dyn Fn(&ChainEvent) + Send + Sync),
     ) -> std::result::Result<ChainOutcome, String> {
         let limited = matches!(engines[0].provider.as_str(), "groq" | "openai");
@@ -3624,26 +3672,43 @@ impl Flow {
             tl.mark(format!("audio split into {} parts of up to ~10 min", parts.len()));
         }
         let t_start = tl.start;
+        let base = tl.events.clone();
+        let save_live = |log: &[(u64, String)]| {
+            let Some((app, rid)) = live else { return };
+            let mut events = base.clone();
+            events.extend(log.iter().map(|(ms, msg)| serde_json::json!({ "ms": ms, "msg": msg })));
+            let json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string());
+            let _ = self.history.set_event_log(rid, &json);
+            let _ = app.emit("wispr:history_changed", ());
+        };
+        save_live(&[]);
         let log: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
         let on_event = |e: &ChainEvent| {
-            log.lock().push((t_start.elapsed().as_millis() as u64, e.message()));
+            {
+                let mut log = log.lock();
+                log.push((t_start.elapsed().as_millis() as u64, e.message()));
+                save_live(&log);
+            }
             notify(e);
         };
-        let total = chain_total_timeout(&parts, engines.len());
+        let total = stt_chain::worst_case(engines, &parts, wait);
         let result = tokio::time::timeout(
             total,
-            stt_chain::transcribe_parts(engines, &parts, opts, &chain_attempt_timeout, &on_event),
+            stt_chain::transcribe_parts(engines, &parts, opts, wait, &on_event),
         )
         .await;
         for (ms, msg) in log.into_inner() {
             tl.mark_at(ms, msg);
         }
         drop(prepared);
-        let outcome = match result {
+        let mut outcome = match result {
             Err(_) => return Err(format!("transcription timed out after {}s", total.as_secs())),
             Ok(Err(e)) => return Err(e.to_string()),
             Ok(Ok(o)) => o,
         };
+        if outcome.transcript.duration_seconds.is_none() {
+            outcome.transcript.duration_seconds = stt_chain::probe_seconds(audio).await;
+        }
         for p in &outcome.parts {
             self.usage.record_stt(&p.provider, &p.model, p.seconds);
         }
@@ -3655,12 +3720,16 @@ impl Flow {
         Ok(outcome)
     }
 
-    /// A conversation's Whisper transcript: Groq Whisper Large v3, and
-    /// Deepgram's hosted Whisper for whatever Groq can't take (its hourly
-    /// limit, or a key problem). Never Turbo.
+    /// A conversation's Whisper transcript, on Groq Whisper Large v3. Never
+    /// Turbo. When Groq's hourly budget runs out part-way, the pass waits for
+    /// it (a few minutes for a file just over half an hour) and continues on
+    /// Large v3. Only when the wait would be long, or Groq fails outright,
+    /// does Deepgram's hosted Whisper take the rest; it is slow, minutes per
+    /// part, which is why it is the last resort and not the first answer.
     async fn run_accuracy_pass(
         &self,
         audio: &std::path::Path,
+        live: Option<(&AppHandle, &str)>,
         on_event: &(dyn Fn(&ChainEvent) + Send + Sync),
     ) -> std::result::Result<(crate::conversation::Accuracy, Option<f64>, Vec<String>), String> {
         let settings = self.settings();
@@ -3670,7 +3739,10 @@ impl Flow {
             diarize: false,
         };
         let mut tl = Timeline::new();
-        let outcome = self.run_stt_chain(&engines, audio, &opts, &mut tl, on_event).await?;
+        let outcome = self
+            .run_stt_chain(&engines, audio, &opts, &mut tl, Some(ACCURACY_WAIT), live, on_event)
+            .await
+            .map_err(pass_error)?;
         let log: Vec<String> = tl
             .events
             .iter()
@@ -3680,8 +3752,7 @@ impl Flow {
         if text.is_empty() {
             return Err("Whisper returned an empty transcript".to_string());
         }
-        let single = outcome.parts.windows(2).all(|w| w[0].label == w[1].label);
-        let (provider, model) = if single {
+        let (provider, model) = if outcome.single_engine() {
             (outcome.provider().to_string(), outcome.model().to_string())
         } else {
             // Mixed engines: keep the first provider id and spell out which

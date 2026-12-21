@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { listen } from "@tauri-apps/api/event";
   import { api, type Recording, type SecretCheck } from "./api";
   import { history } from "./history-store.svelte";
   import { settings } from "./settings-store.svelte";
@@ -20,7 +21,19 @@
   let sttModels = $derived(sttModelsFor(sttProvider));
   let cleanupModels = $derived(llmModelsFor(cleanupProvider));
   let draftModels = $derived(llmModelsFor(draftProvider));
-  let canDiarize = $derived(sttProvider === "deepgram" || sttProvider === "elevenlabs" || (sttProvider === "openai" && sttModel === "gpt-4o-transcribe-diarize"));
+  let canDiarize = $derived(sttProvider === "deepgram" || sttProvider === "elevenlabs" || sttProvider === "gemini" || (sttProvider === "openai" && sttModel === "gpt-4o-transcribe-diarize"));
+  // Live steps from the backend while a rerun transcribes: which part is
+  // going to which engine, and every hand-over between engines.
+  $effect(() => {
+    if (!open) return;
+    const id = rec.id;
+    const un = listen<{ id: string; stage: string }>("wispr:job_stage", (e) => {
+      if (e.payload.id === id && running) stage = e.payload.stage;
+    });
+    return () => {
+      un.then((f) => f());
+    };
+  });
   let ready = $derived((!transcribe || sttReady(secrets, sttProvider)) && (!cleanup || llmReady(secrets, cleanupProvider)) && (!(draft || meeting) || llmReady(secrets, draftProvider)));
 
   $effect(() => {
@@ -66,7 +79,7 @@
         sttModel = "gpt-4o-transcribe-diarize";
         switchNote = "Changed to GPT-4o Diarize because the selected OpenAI model has no speaker labels.";
       }
-    } else if (sttProvider !== "deepgram" && sttProvider !== "elevenlabs") {
+    } else if (sttProvider !== "deepgram" && sttProvider !== "elevenlabs" && sttProvider !== "gemini") {
       sttProvider = "deepgram"; sttModel = "nova-3";
       switchNote = "Changed to Deepgram Nova-3 because Whisper does not support speaker labels.";
     }
@@ -116,7 +129,7 @@
     </div>
     {#if !ready}<p class="warn">Add the selected provider key in Settings first.</p>{/if}{#if error}<p class="warn">{error}</p>{/if}
     {#if confirmReplace}<p class="warn">This will replace the current transcript (AI versions are kept until regenerated). Click again to continue.</p>{/if}
-    <footer><span>{stage}</span><div><button class="ghost" onclick={() => (open = false)} disabled={running}>Cancel</button><button class="primary" onclick={run} disabled={running || !ready || !(transcribe || cleanup || draft || meeting)}>{running ? stage || "Working..." : confirmReplace ? "Yes, replace & run" : "Run selected"}</button></div></footer>
+    <footer><span>{stage}</span><div><button class="ghost" onclick={() => (open = false)} disabled={running}>Cancel</button><button class="primary" onclick={run} disabled={running || !ready || !(transcribe || cleanup || draft || meeting)}>{running ? "Working…" : confirmReplace ? "Yes, replace & run" : "Run selected"}</button></div></footer>
   </div>
 {/if}
 

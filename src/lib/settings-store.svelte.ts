@@ -76,7 +76,7 @@ const FALLBACK: AppSettings = {
   device_name: "",
   upload_kind: "voice_note",
   stt_fallback: true,
-  stt_fallback_model: "whisper-large",
+  stt_fallback_model: "nova-3",
 };
 
 class SettingsStore {
@@ -337,6 +337,32 @@ class SettingsStore {
         }
         try {
           await store?.set("sttLargeV3Migrated", true);
+          await store?.save();
+        } catch {
+          /* best-effort marker */
+        }
+      }
+    }
+
+    // 2c-3) One-time (Dec 2026): v3.8.0-nightly.1 made Deepgram's hosted
+    //     Whisper the last fallback. It takes minutes for a 10-minute part
+    //     (one upload sat on it for 2.5 minutes with no answer), so the
+    //     default is Nova-3. Marker-gated: choosing Whisper again sticks.
+    {
+      const store = await this.getStore().catch(() => null);
+      let done = false;
+      try {
+        done = (await store?.get<boolean>("sttFallbackNova3Migrated")) ?? false;
+      } catch {
+        /* treat as not-yet-migrated */
+      }
+      if (!done) {
+        if (this.s.stt_fallback_model !== "nova-3") {
+          this.s.stt_fallback_model = "nova-3";
+          migrated = true;
+        }
+        try {
+          await store?.set("sttFallbackNova3Migrated", true);
           await store?.save();
         } catch {
           /* best-effort marker */

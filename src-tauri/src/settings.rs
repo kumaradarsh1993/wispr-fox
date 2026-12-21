@@ -221,14 +221,15 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub stt_fallback: bool,
 
-    /// Deepgram model used as the last fallback: `"whisper-large"` (Deepgram's
-    /// hosted Whisper, closest to Groq's wording) or `"nova-3"` (faster).
+    /// Deepgram model used as the last fallback: `"nova-3"` (fast, the
+    /// default) or `"whisper-large"` (Deepgram's hosted Whisper: closer to
+    /// Groq's wording, but minutes per 10-minute part).
     #[serde(default = "default_stt_fallback_model")]
     pub stt_fallback_model: String,
 }
 
 fn default_stt_fallback_model() -> String {
-    crate::stt::deepgram::WHISPER_MODEL.to_string()
+    crate::stt::deepgram::DEFAULT_MODEL.to_string()
 }
 
 fn default_upload_kind() -> String {

@@ -153,7 +153,14 @@ impl SttProvider for DeepgramStt {
         let bytes = fs::read(wav_path).await?;
         // Per-request deadline scaled to the file; overrides the client's
         // 90 s fallback, which a long meeting upload would blow through.
-        let deadline = super::scaled_request_timeout(bytes.len() as u64);
+        // Deepgram's hosted Whisper is far slower than Nova (minutes for a
+        // 10-minute file), so it gets up to Deepgram's own 10-minute limit;
+        // the caller decides how long it is actually willing to wait.
+        let deadline = if self.model.starts_with("whisper") {
+            Duration::from_secs(585)
+        } else {
+            super::scaled_request_timeout(bytes.len() as u64)
+        };
         // `diarize_model` both enables diarization and pins the version in one
         // parameter; `latest` keeps Nova on Deepgram's current speaker model.
         // Pre-recorded diarization is included in the base rate (Deepgram

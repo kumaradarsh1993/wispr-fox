@@ -1,6 +1,6 @@
 <script lang="ts">
   import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
-  import { listen } from "@tauri-apps/api/event";
+  import { emit, listen } from "@tauri-apps/api/event";
   import { goto } from "$app/navigation";
   import { api, type SecretCheck } from "$lib/api";
   import { history } from "$lib/history-store.svelte";
@@ -81,20 +81,25 @@
   let errors = $state<Record<string, string>>({});
   /** Record id each finished file produced, for "open what just finished". */
   let doneIds = $state<Record<string, string>>({});
+  /** The files of the run in flight. Shown instead of `paths` while it runs,
+   *  because the page clears `paths` when Upload is pressed again. */
+  let runPaths = $state<string[]>([]);
   let running = $state(false);
   let finished = $state(false);
   let finishedKind = $state<Kind>("voice_note");
+  const listed = $derived(running || finished ? runPaths : paths);
 
   // Reset when the dialog OPENS (closed → open transition only). Re-running
   // on every tracked change once wiped the "N transcribed / Close" state the
   // moment a batch finished, so keep this edge-triggered.
   let wasOpen = false;
   $effect(() => {
-    if (open && !wasOpen) {
+    if (open && !wasOpen && !running) {
       kind = forcedKind ?? savedKind();
       statuses = {};
       errors = {};
       doneIds = {};
+      runPaths = [];
       finished = false;
       stageText = "";
       optionsOpen = false;
@@ -122,6 +127,21 @@
     return () => {
       un.then((f) => f());
     };
+  });
+
+  // A clock on the file in flight, so a long step (a wait for Groq's hourly
+  // limit, a slow engine) reads as working, not frozen.
+  let startedAt = $state(0);
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!running) return;
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
+  const elapsed = $derived.by(() => {
+    if (!running || !startedAt) return "";
+    const s = Math.max(0, Math.floor((now - startedAt) / 1000));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
   });
 
   const sttModels = $derived(sttModelsFor(sttProvider));
@@ -179,10 +199,12 @@
     paths = paths.filter((x: string) => x !== p);
   }
 
+  /** Close the dialog. While files are still being transcribed this only
+   *  hides it: the work carries on, the rows update on their page, and
+   *  opening the dialog again shows the progress. */
   function close() {
-    if (running) return;
     open = false;
-    paths = [];
+    if (!running) paths = [];
   }
 
   async function runOne(p: string): Promise<string> {
@@ -220,6 +242,7 @@
     finishedKind = kind;
     // Snapshot the queue so removing rows mid-run can't desync the loop.
     const queue = [...paths];
+    runPaths = queue;
     for (const p of queue) statuses[p] = "queued";
     statuses = { ...statuses };
 
@@ -227,6 +250,8 @@
       statuses[p] = "working";
       statuses = { ...statuses };
       stageText = "Starting…";
+      startedAt = Date.now();
+      now = startedAt;
       try {
         doneIds[p] = await runOne(p);
         statuses[p] = "done";
@@ -244,6 +269,21 @@
     running = false;
     finished = true;
     stageText = "";
+
+    // Hidden while it worked: nothing to show the result in, so say it once
+    // and leave the user where they are.
+    if (!open) {
+      // The floater's bubble, not a native dialog: those can open behind
+      // every window on macOS.
+      const where = finishedKind === "conversation" ? "Conversations" : "Home";
+      if (errCount > 0) {
+        void emit("wispr:clippy_warning", `Upload finished: ${doneCount} transcribed, ${errCount} failed. See ${where}.`);
+      } else {
+        void emit("wispr:clippy_message", `Upload finished. It is in ${where}.`);
+      }
+      paths = [];
+      return;
+    }
 
     // Everything worked: let the ticks read "Transcription done" for a beat,
     // then take the user to what they made — one conversation opens in full,
@@ -289,7 +329,7 @@
         <h2>Upload audio</h2>
         <p class="sub">What kind of recording is it?</p>
       </div>
-      <button class="x" onclick={close} disabled={running} aria-label="Close">×</button>
+      <button class="x" onclick={close} aria-label={running ? "Hide while it works" : "Close"} title={running ? "Hide: transcription carries on" : "Close"}>×</button>
     </header>
 
     <!-- The one question every upload asks first. -->
@@ -331,8 +371,8 @@
 
     <!-- Drop / pick zone. Files can be dragged anywhere onto the window, or
          picked here. The list shows what's staged. -->
-    <div class="dropzone" class:filled={paths.length > 0}>
-      {#if paths.length === 0}
+    <div class="dropzone" class:filled={listed.length > 0}>
+      {#if listed.length === 0}
         <svg class="drop-icon" viewBox="0 0 24 24" width="34" height="34" aria-hidden="true">
           <path d="M12 15V4M8 8l4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
           <path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -343,7 +383,7 @@
         <p class="formats">wav · mp3 · m4a · aac · ogg · opus · flac · webm</p>
       {:else}
         <ul class="file-list">
-          {#each paths as p (p)}
+          {#each listed as p (p)}
             <li class="file-row" class:err={statuses[p] === "error"}>
               <svg class="file-ic" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
                 <path d="M4 2h5l3 3v9a0 0 0 0 1 0 0H4a0 0 0 0 1 0 0V2z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
@@ -351,7 +391,7 @@
               </svg>
               <span class="file-name" title={p}>{baseName(p)}</span>
               {#if statuses[p] === "working"}
-                <span class="fstate working">{stageText || "Working…"}</span>
+                <span class="fstate working" title={stageText}>{stageText || "Working…"}{#if elapsed} · {elapsed}{/if}</span>
               {:else if statuses[p] === "queued"}
                 <span class="fstate queued">Queued</span>
               {:else if statuses[p] === "done"}
@@ -364,7 +404,7 @@
             </li>
           {/each}
         </ul>
-        {#if !running}
+        {#if !running && !finished}
           <button class="add-more" onclick={pickFiles}>+ Add more</button>
         {/if}
       {/if}
@@ -405,7 +445,7 @@
             {#if accuracy}
               <div class="opt-row">
                 <span class="opt-label">Whisper transcript</span>
-                <em class="why">Groq Whisper Large v3, never Turbo. If Groq hits its free-tier limit part-way, Deepgram's Whisper does the rest.</em>
+                <em class="why">Groq Whisper Large v3, never Turbo. Groq's free tier gives 30 minutes of audio an hour, so on a longer file the transcript waits a few minutes for it and then continues. You can hide this dialog meanwhile.</em>
               </div>
             {/if}
             {#if notes}
@@ -505,7 +545,7 @@
           {finishedKind === "conversation" ? "Added to Conversations." : "Added to Home."}
         </span>
       {:else if running}
-        <span class="hint-msg">{stageText || "Working…"} ({doneCount + errCount}/{paths.length} done)</span>
+        <span class="hint-msg">{doneCount + errCount} of {runPaths.length} done{#if elapsed} · {elapsed} on this file{/if}. You can hide this; it keeps working.</span>
       {:else}
         <span class="hint-msg">
           {paths.length === 0 ? "Add at least one audio file." : `${paths.length} file${paths.length === 1 ? "" : "s"} ready.`}
@@ -517,7 +557,7 @@
             {finishedKind === "conversation" ? (doneCount === 1 ? "Open conversation" : "Open Conversations") : "Open Home"}
           </button>
         {/if}
-        <button class="ghost" onclick={close} disabled={running}>{finished ? "Close" : "Cancel"}</button>
+        <button class="ghost" onclick={close}>{running ? "Hide" : finished ? "Close" : "Cancel"}</button>
         {#if !finished}
           <button class="primary" onclick={transcribeAll} disabled={!canTranscribe}>
             {running ? "Transcribing…" : `Transcribe ${paths.length || ""}`.trim()}
@@ -636,7 +676,17 @@
   .file-ic { color: var(--text-secondary); flex-shrink: 0; }
   .file-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .fstate { font-size: 11px; font-weight: 600; flex-shrink: 0; }
-  .fstate.working { color: var(--accent); }
+  /* A stage can be a full sentence ("…reached its limit. Waiting 5m02s…"),
+     so it may wrap instead of pushing the file name out of the row. */
+  .fstate.working {
+    color: var(--accent);
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 68%;
+    text-align: right;
+    line-height: 1.35;
+    font-variant-numeric: tabular-nums;
+  }
   .fstate.queued { color: var(--text-secondary); }
   .fstate.done { color: #2e9e5b; }
   .fstate.error { color: var(--danger); }
