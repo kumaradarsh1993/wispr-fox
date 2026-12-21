@@ -195,8 +195,7 @@ pub fn run() {
                 });
             }
             // Spawn retention sweeper.
-            let settings_arc: Arc<Mutex<AppSettings>> = Arc::new(Mutex::new(settings.clone()));
-            gc::spawn(history.clone(), settings_arc);
+            gc::spawn(history.clone(), flow.settings_handle());
 
             // Every active dictation binding uses the same adaptive tap/hold
             // contract. Legacy sticky fields still deserialize but are not

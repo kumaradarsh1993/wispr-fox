@@ -15,7 +15,10 @@ use crate::history::History;
 use crate::settings::AppSettings;
 
 const TICK: Duration = Duration::from_secs(3600);
+const FIRST_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
+/// `settings` must be the live settings (the same `Arc` Flow holds). A copy
+/// taken at startup holds the Rust defaults (3 days), not what the user saved.
 pub fn spawn(history: History, settings: Arc<Mutex<AppSettings>>) {
     tauri::async_runtime::spawn(async move {
         // Once per launch: part files a transcription left behind when the
@@ -25,6 +28,10 @@ pub fn spawn(history: History, settings: Arc<Mutex<AppSettings>>) {
             crate::stt::chain::cleanup_stale_parts(audio_dir.as_deref())
         })
         .await;
+        // The webview pushes the saved settings a moment after launch. Until
+        // then the settings are the Rust defaults, so a sweep right now would
+        // purge by the default 3 days instead of the user's retention.
+        tokio::time::sleep(FIRST_SWEEP_DELAY).await;
         let mut interval = tokio::time::interval(TICK);
         loop {
             interval.tick().await;

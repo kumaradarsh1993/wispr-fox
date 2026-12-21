@@ -917,6 +917,12 @@ impl Flow {
         self.settings.lock().clone()
     }
 
+    /// The live settings cell, for background tasks (the retention sweep)
+    /// that must see what the user saved rather than a startup copy.
+    pub fn settings_handle(&self) -> Arc<Mutex<AppSettings>> {
+        self.settings.clone()
+    }
+
     pub fn set_settings(&self, s: AppSettings) -> AppSettings {
         std::mem::replace(&mut *self.settings.lock(), s)
     }
