@@ -75,3 +75,16 @@ The real server state was not inspected. That would need Adarsh's account token,
   - voice-note uploads of long .m4a files with Groq or OpenAI still fail;
   - the Whisper retry on the 95-minute file has not been confirmed;
   - Adarsh pushes `main`.
+
+## 2026-12-21 — Groq limits, engine fallback, Gemini Transcribe, Conversations list (v3.8.0-nightly.1)
+
+- **Input:** Adarsh's dictated brief (21 Dec): keep Groq Whisper Large v3 as the default; on a hiccup retry on Turbo, then Deepgram (about $100 of credit left); tell him each hand-over; conversations always on the most accurate Whisper, never Turbo; check whether Deepgram diarizes with Whisper; update models; fix cleanup; rework the Conversations page; ship a nightly and install it. Mid-run he added: validate Google AI Mode's provider claims, integrate Gemini Transcribe, make room for ElevenLabs.
+- **Live trigger:** at 17:52 IST he uploaded a 32.5-minute .m4a (1,954 s, 20 MB) twice. Both Groq models refused it instantly with a 413: one request may not exceed the 1,800 s hourly budget.
+- **Findings (primary sources, 21 Dec):**
+  - Groq limits are per model (rate-limits page lists each Whisper model; the 429/413 names the model).
+  - Deepgram diarizes with its hosted Whisper, but `whisper-large` is Whisper Large **v2**. Pre-recorded diarization is included; Whisper Large $0.0048/min, Nova-3 multi $0.0052/min. No Nova-4; Flux is streaming-only. Deepgram models default to English, so Nova-3 had been running English-only for his Hinglish.
+  - Gemini Transcribe 1: free tier 30 RPM / 300 RPD / 100K TPM, paid $0.19/h; speakers only up to 15 minutes; free-tier content may be used by Google.
+  - ElevenLabs Scribe v3: $0.20/h, 4.5 h/month free on the API, speakers on files up to 15 h.
+  - Artificial Analysis AA-WER v2.2: Scribe v3 1.87%, Gemini Transcribe 1 2.14%, Groq Large v3 4.35%, Turbo 4.48%, Nova-3 5.10%. Diarization error (WDER): Scribe v3 10.4%, Nova-3 16.7%.
+- **Built:** see HANDOVER 2026-12-21. Fallback chain with per-part hand-over; Gemini Transcribe engine; LLM fallback Groq ↔ Gemini; Gemini Helium default; Conversations list redesign; upload → open/flash; sidebar busy fix.
+- **Shipped:** tag `v3.8.0-nightly.1` on `30f5c7c` (branch `stt-fallback-and-conversations`), CI green, installed on this Mac. `main` untouched (Adarsh pushes it).

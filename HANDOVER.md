@@ -5,7 +5,9 @@
 > and `CLAUDE.md` for conventions and ground rules. Everything else is a
 > specialist doc (see the map at the bottom).
 >
-> **Last updated: 2026-11-23.** **`v3.7.0` is stable/Latest**: the Refresh sync
+> **Last updated: 2026-12-21.** **`v3.8.0-nightly.1` is the newest nightly**
+> (engine fallback, Gemini Transcribe, Conversations list; see the 2026-12-21
+> section). **`v3.7.0` is stable/Latest**: the Refresh sync
 > check, the storage cap no longer deleting transcripts, long compressed
 > uploads split for Whisper, and Mac Drafting on ⇧⌥Space (see the 2026-11-23
 > and 2026-11-03 sections). Design brief: `docs/DESIGN_v3.5.md`.
@@ -18,6 +20,62 @@
 > because the release workflow reads them from there; move them to the archive
 > once that version ships as stable. Older sections below cite
 > `docs/RELEASE_NOTES_v*-nightly*.md`, and those files are now in the archive.
+
+## 2026-12-21 — v3.8.0-nightly.1: engine fallback, Gemini Transcribe, Conversations list
+
+Branch `stt-fallback-and-conversations` (tag on `30f5c7c`; not merged to
+`main`). It also carries `c541e27` (landing page + updater picks the highest
+version), which was waiting for "the next release".
+
+**Why notes failed.** Groq's free tier (rate-limits page, 21 Dec) keeps a
+separate budget per Whisper model: 1,800 audio s/hour, 7,200/day, 10 RPM,
+100 RPD. One request may not exceed the hour's budget, so a 32.5-minute .m4a
+(1,954 s, 20 MB, under the byte limit) got an instant **413** on both models.
+GPT-OSS on Groq is 8,000 TPM / 100 RPD, so long cleanups and notes fail too.
+
+**`stt/chain.rs`.** `Engine` list + `transcribe_parts`: each part goes to the
+current engine; on any error except our own I/O the next engine takes that
+part and the rest (sticky). `prepare_parts` cuts audio into ≤20 MB of 16 kHz
+mono WAV (≈655 s): WAV via `shrink_for_stt` + `chunk::split_wav_if_needed`;
+compressed files on macOS via `afinfo` (duration) + `afconvert`; elsewhere
+sent whole. `short_reason` turns provider bodies into "hourly audio limit, free
+again in 4m10s".
+- `flow::build_stt_chain`: chosen engine, then the other Groq Whisper model,
+  then Deepgram (`stt_fallback_model`, default `whisper-large`). Keys missing →
+  engine skipped. `stt_fallback=false` → chosen engine only.
+- `flow::build_accuracy_chain` (conversation Whisper pass): Groq Large v3 →
+  Deepgram `whisper-large`. **Never Turbo** (Adarsh's rule).
+- `run_stt_chain` records usage per part and logs `engine · <summary>
+  (fallback)`; HistoryRow turns that into a "via …" chip. Dictation emits
+  `wispr:clippy_message` per hand-over; uploads emit `wispr:job_stage`.
+- Speaker pass: chosen engine, then Deepgram Nova-3 if it fails.
+- Diarized uploads still go to ONE engine, whole file.
+
+**Engines.** `stt/gemini.rs` = Gemini Transcribe 1 on the Interactions API
+(inline base64 ≤70 MB, `verbatim` mode, speakers only ≤15 min, uses the Gemini
+LLM key; free tier: Google may use the audio). Deepgram `query_params`:
+Nova-3 with no hint → `language=multi`; Whisper → `detect_language=true`,
+`diarize=true`. Deepgram's `whisper-large` is **Large v2** (their docs).
+ElevenLabs default `scribe_v3`.
+
+**LLM.** `llm::FallbackLlm` wraps every `build_llm_provider` call (Groq ↔
+Gemini, OpenAI → Gemini/Groq), so cleanup, drafts, notes and titles survive a
+Groq 413/429. Gemini default `gemini-helium` (Gemini 4, free tier, MINIMAL
+thinking); Hydrogen/Neon/Carbon → LOW; 2.5 Flash ids retired. `spawn_title`
+logs a failed title on the row (`History::append_event`).
+
+**UI.** Conversations: one dated list, blue tint, title/summary/length/date,
+click = open partly (first 6 turns), "Open conversation" = reader. Upload
+dialog: "✓ Transcription done", then `focusRequest` opens the conversation
+(one) or flashes rows (`flashRow`, `data-rec-id`). Sidebar busy state reads
+`wispr:flow_snapshot` (the legacy string stuck "busy" after reruns, greying
+out the Polish switch). Settings → Providers: fallback toggle + Deepgram
+model. One-time `sttLargeV3Migrated` moves Groq Turbo → Large v3.
+
+**Checks.** `cargo test --lib` 141 passed (new: chain, deepgram params,
+gemini request/response, FallbackLlm); `svelte-check` 0 errors; CI green
+(run 50804798757). Installed on this Mac 21 Dec 18:43 IST after a 2-minute
+idle check; old app kept as `/Applications/wispr-fox 3.7.0 backup.app`.
 
 ## 2026-11-23 — v3.7.0 stable
 
