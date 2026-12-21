@@ -77,6 +77,92 @@ gemini request/response, FallbackLlm); `svelte-check` 0 errors; CI green
 (run 50804798757). Installed on this Mac 21 Dec 18:43 IST after a 2-minute
 idle check; old app kept as `/Applications/wispr-fox 3.7.0 backup.app`.
 
+### nightly.2 (same day): the stuck upload
+
+**What happened on nightly.1.** A 32-minute voice-note upload sat on
+"Transcribing" until Adarsh quit the app. The evidence is the error the app
+saved on a conversation run minutes earlier: `Groq Whisper Large v3: hourly
+audio limit, free again in 5m2s · Deepgram Whisper Large: network error …
+error sending request`. Groq did parts 1–2 (2 × 651 s), refused part 3, and
+the part went to Deepgram's hosted Whisper, which did not answer within the
+152 s request deadline. Uplink was 234 Mbps and Groq was up, so it is the
+engine: Deepgram's docs warn Whisper requests can run to their 10-minute
+limit. Its real speed is still unmeasured.
+
+**Groq's limit is a bucket.** "Free again in 5m2s" for a 153 s shortfall
+means 0.5 s of audio refills per second. A file over 30 minutes therefore
+costs about 2 s of waiting per extra second of audio on one model.
+
+**`stt/chain.rs` (rewritten).**
+- `Engine::attempt_timeout`: Groq 45 s; Deepgram Whisper
+  `clamp(120 + 0.5 × audio, 150, 570)` s; everything else size-scaled + 15 s.
+- Rate-limit memory (`cooldowns()`, process-wide): after "try again in X",
+  that engine is skipped for parts at least 90% as long as the refused one
+  until X passes, in this run and later ones (`ChainEvent::Skipped`, no
+  request, no floater notice). Shorter requests still try. An engine with no
+  alternative is asked anyway.
+- Failures: rate limit → skip this part only; network → engine out for the
+  run, and the same provider's other models too when another provider
+  exists; anything else → out for the run.
+- `WaitPolicy`: sleep through a short limit and stay on the same engine.
+  Used only by the conversation Whisper pass (`ACCURACY_WAIT`: 6.5 min per
+  wait, 14 min per run), which stays Large v3 → Deepgram Whisper.
+- `ChainOutcome::fell_back()` = any part not done by the first engine;
+  `live_failures` counts real failed requests (the "Transcribed with …"
+  floater notice needs one).
+- `prepare_parts`: a format `afconvert` can't read (.ogg/.opus/.webm) is
+  sent whole instead of failing; temp files are owned from creation.
+  `cleanup_stale_parts` runs once at launch (files older than 10 min).
+
+**Elsewhere.**
+- Last fallback default is **Deepgram Nova-3** (`stt_fallback_model`;
+  one-time `sttFallbackNova3Migrated`). Whisper Large stays selectable.
+- `run_stt_chain(…, wait, live, notify)`: with `live = (app, record_id)` the
+  row's `event_log` is saved on every chain event (`History::set_event_log`),
+  so HistoryRow shows the live step and an interrupted run keeps its log.
+- `transcribe_conversation` saves the speakers as soon as they arrive.
+  `History::recover_stranded` now also fixes conversations: a pass left
+  `running` becomes `failed` (Retry shows) and a row with a transcript goes
+  back to `done`. Local rows only.
+- UploadDialog can be hidden while running (`runPaths` keeps the list),
+  shows a clock, and reports the result through the floater. RerunDialog and
+  the conversation reader listen to `wispr:job_stage`.
+
+### nightly.3 (same day): opening scene, Conversations frame
+
+- `app.css`: `wf-rise` / `wf-slide` / `wf-pop` / `wf-fade`, staggered by
+  `--i` (38 ms). **`backwards` fill only**: a transform left on a card would
+  make it the containing block for its `position: fixed` dialogs. Keyframes
+  come in `-a`/`-b` pairs; flipping `body[data-open]` renames them and
+  restarts the entrance without re-creating the page.
+- The entrance replays on `wispr:window_opened` (emitted by
+  `tray::announce_opened` when a hidden or minimized main window is shown;
+  on Windows the page first loads hidden, so this is the only time it is
+  seen) and after 2 minutes out of sight (`visibilitychange`).
+- `.wf-sky`: accent-coloured light from the top right; Conversations
+  overrides it with `--convo` (blue; `#74abe3` on dark).
+- Conversations uses Home's frame: `.convos` no longer scrolls; `.rows` and
+  `.reader-scroll` do; `.convo-meadow` is pinned at the bottom.
+- `.date-divider` is a sticky pill (the full-width band striped the meadow).
+- `flashRow` uses the Web Animations API, not a class (a class swap would
+  restart the entrance).
+- **UI review harness** (not in the repo):
+  `~/.kiro/crew/workspace/wisprfox-ui/` holds `mock.js` (a stand-in for the
+  Tauri backend with fixture rows), `shoot.mjs` and `replay.mjs`. Serve
+  `build/` on 127.0.0.1:4173 and they render any page in the debug Chrome
+  (port 9222). Its screenshots mirror the page behind a `backdrop-filter`;
+  that is a capture artefact, present with animations off too.
+
+**Still open after nightly.3.**
+- Deepgram hosted Whisper's speed has not been measured.
+- Gemini Transcribe and the Gemini Helium LLM default have unit tests for
+  their request and response shapes but no live call yet.
+- When the LLM backup answers (Groq → Gemini), the row still records the
+  first provider's name and model.
+- With a non-Groq engine first, the audio isn't cut into parts, so a Groq
+  fallback gets the whole file.
+- This Mac holds history only from 18 Dec although retention is 7 days.
+
 ## 2026-11-23 — v3.7.0 stable
 
 **Why the Whisper step failed on long conversations.** A 95-minute phone .m4a

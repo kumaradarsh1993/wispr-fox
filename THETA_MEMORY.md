@@ -88,3 +88,13 @@ The real server state was not inspected. That would need Adarsh's account token,
   - Artificial Analysis AA-WER v2.2: Scribe v3 1.87%, Gemini Transcribe 1 2.14%, Groq Large v3 4.35%, Turbo 4.48%, Nova-3 5.10%. Diarization error (WDER): Scribe v3 10.4%, Nova-3 16.7%.
 - **Built:** see HANDOVER 2026-12-21. Fallback chain with per-part hand-over; Gemini Transcribe engine; LLM fallback Groq ↔ Gemini; Gemini Helium default; Conversations list redesign; upload → open/flash; sidebar busy fix.
 - **Shipped:** tag `v3.8.0-nightly.1` on `30f5c7c` (branch `stt-fallback-and-conversations`), CI green, installed on this Mac. `main` untouched (Adarsh pushes it).
+
+## 2026-12-21 (evening) — stuck upload on nightly.1; nightly.2 fix; nightly.3 opening scene
+
+- **Input 1 (18:56 IST):** Adarsh asked for a sanity check of everything just shipped (code, visual, function, Windows and Mac), and a more picturesque opening of the window with more motion.
+- **Input 2 (19:03 IST, intervention):** "it seems to be stuck for some time… a bug in the current system, please fix it." He had uploaded the 32-minute .m4a as a voice note at 18:59 on nightly.1.
+- **Diagnosis:** the row stayed `transcribing` with no log; the app had exited cleanly at 19:01:23 (the prefs file is saved on exit, no crash report), leaving 125 MB of part files. The cause came from the error saved on the conversation he had retried minutes before: Groq Large v3 refused part 3 ("free again in 5m2s") and Deepgram's hosted Whisper then gave no answer within 152 s. Uplink measured 234 Mbps; Groq status was green. A 153 s shortfall freeing in 302 s shows Groq's limit refills at 0.5 audio-seconds per second.
+- **nightly.2 (commit `3c298c3`):** per-engine deadlines, rate-limit memory with skip-then-reuse, network failures skip the same provider, Nova-3 as the last fallback, the conversation Whisper pass waits for Groq instead of leaving Large v3, speakers saved early, event log saved live, upload dialog hideable with a clock, interrupted conversations recovered at launch, stale part files cleaned. 153 tests.
+- **nightly.3 (commit `d4e20d9`):** opening scene (staggered rise, sidebar slide, fox pop, meadow rise, sky wash) that replays when the window is reopened; Conversations on Home's frame with a blue sky; date pills; dialog entrances; short engine chip.
+- **How the UI was reviewed:** Kiro's window was full screen, so no app window was on screen to drive. The built frontend was rendered in the debug Chrome with a stand-in backend (`~/.kiro/crew/workspace/wisprfox-ui/`), in light and dark, including entrance frames and the replay.
+- **Not verified live:** the new chain against real Groq limits, Deepgram Whisper's speed, Gemini Transcribe, Gemini Helium. Real-app visuals on WKWebView.
